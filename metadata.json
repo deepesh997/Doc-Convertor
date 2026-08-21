@@ -1,0 +1,6 @@
+{
+  "name": "Markdown to DOCX Converter",
+  "description": "Tayana Academy Universal Document Converter - bidirectional conversion between Microsoft Word (.docx), PDF (.pdf), and Markdown (.md) with custom styling, running headers, and batch folder processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
