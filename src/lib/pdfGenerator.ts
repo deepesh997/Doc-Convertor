@@ -1,7 +1,8 @@
 import jsPDF from 'jspdf';
 import { marked, Tokens } from 'marked';
 import { DocxThemeSettings, DEFAULT_THEME_SETTINGS } from '../types';
-import { renderMermaidSvg, isMermaidCode } from './mermaidRenderer';
+import { renderMermaidSvg, isMermaidCode, rasterizeSvgToPngDataUrl, normalizeMermaidInMarkdown } from './mermaidRenderer';
+import { loadImageData, extractImageInfoFromToken, extractImageInfoFromHtml } from './imageLoader';
 
 /**
  * Converts a hex color (#1E3A8A or 1E3A8A) to [r, g, b] numbers
@@ -34,103 +35,62 @@ function getJsPdfFontName(fontFamily?: string): 'helvetica' | 'times' | 'courier
 }
 
 /**
- * Converts Mermaid SVG markup into a raster PNG DataURL for native embedding in jsPDF
- */
-async function svgToPngDataUrl(svgString: string): Promise<{ dataUrl: string; width: number; height: number } | null> {
-  return new Promise((resolve) => {
-    try {
-      // Ensure SVG has proper dimensions / namespaces
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(svgString, 'image/svg+xml');
-      const svgEl = doc.querySelector('svg');
-      if (!svgEl) {
-        resolve(null);
-        return;
-      }
-
-      // Read or assign width & height
-      let width = 700;
-      let height = 350;
-      const viewBox = svgEl.getAttribute('viewBox');
-      if (viewBox) {
-        const parts = viewBox.split(/[\s,]+/).map(Number);
-        if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
-          width = parts[2];
-          height = parts[3];
-        }
-      } else {
-        const wAttr = parseFloat(svgEl.getAttribute('width') || '');
-        const hAttr = parseFloat(svgEl.getAttribute('height') || '');
-        if (wAttr && hAttr) {
-          width = wAttr;
-          height = hAttr;
-        }
-      }
-
-      svgEl.setAttribute('width', width.toString());
-      svgEl.setAttribute('height', height.toString());
-      svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-
-      const serialized = new XMLSerializer().serializeToString(svgEl);
-      const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const scale = 2; // Crisp 2x retina render
-        canvas.width = width * scale;
-        canvas.height = height * scale;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL('image/png');
-          URL.revokeObjectURL(url);
-          resolve({ dataUrl, width, height });
-          return;
-        }
-        URL.revokeObjectURL(url);
-        resolve(null);
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(null);
-      };
-      img.src = url;
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-/**
- * Sanitizes Unicode characters and converts extended glyphs/symbols into
- * standard ASCII equivalents compatible with standard PDF fonts (WinAnsi encoding)
+ * Sanitizes Unicode characters, box-drawing glyphs, arrows, and extended symbols
+ * into crisp standard ASCII equivalents compatible with standard PDF fonts (WinAnsi encoding)
+ * to prevent corruption into '%' or illegible characters.
  */
 function cleanPdfText(text: string): string {
   if (!text) return '';
   return text
-    .replace(/⇄/g, ' <-> ')
-    .replace(/↔/g, ' <-> ')
-    .replace(/➔|→/g, ' -> ')
-    .replace(/←/g, ' <- ')
-    .replace(/⇒/g, ' => ')
-    .replace(/⇐/g, ' <= ')
-    .replace(/•/g, '-')
-    .replace(/[“”]/g, '"')
-    .replace(/[‘’]/g, "'")
-    .replace(/—/g, ' - ')
-    .replace(/–/g, '-')
+    // Box drawing corners, intersections, junctions -> '+'
+    .replace(/[┌┐└┘╔╗╚╝┬┴┼├┤╦╩╬╠╣╒╕╘╛╓╖╙╜╞╡╫╪╭╮╯╰╱╲╳]/g, '+')
+    // Box drawing horizontal lines and dashes -> '-'
+    .replace(/[─═━┄┅┈┉╍—–˗‒―]/g, '-')
+    // Box drawing vertical lines and pipes -> '|'
+    .replace(/[│║┃┆┊╎╏╽╿]/g, '|')
+    // Bidirectional and directional arrows - preserve exact single-character column width for ASCII art!
+    .replace(/[↔⇄⇋⇌⬄⇔]/g, '<>')
+    .replace(/[→⇒⇢⇨➔➜➝➞➡⇾]/g, '>')
+    .replace(/[←⇐⇠⇦⬅]/g, '<')
+    .replace(/[↑⇑⇧⬆▲]/g, '^')
+    .replace(/[↓⇓⇩⬇▼]/g, 'v')
+    .replace(/[▶►]/g, '>')
+    .replace(/[◀◄]/g, '<')
+    // Checkmarks and crosses
+    .replace(/[✓✔☑]/g, '[x]')
+    .replace(/[✗✘✕☒✖]/g, '[ ]')
+    // Bullets, stars, and markers
+    .replace(/[•●○◦∙⦿⦾★☆✦✧]/g, '*')
+    // Blocks, shades, and bars
+    .replace(/[█▓▒░▀▄▌▐■□▪▫▬▭▮▯▰▱]/g, '#')
+    // Quotes & typographic punctuation
+    .replace(/[“”„«»]/g, '"')
+    .replace(/[‘’‚‹›′]/g, "'")
     .replace(/…/g, '...')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/·/g, '.')
+    // Math & common symbols
+    .replace(/©/g, '(c)')
+    .replace(/®/g, '(R)')
+    .replace(/™/g, '(TM)')
+    .replace(/°/g, ' deg')
+    .replace(/±/g, '+/-')
+    .replace(/×/g, 'x')
+    .replace(/÷/g, '/')
+    .replace(/≠/g, '!=')
+    .replace(/≤/g, '<=')
+    .replace(/≥/g, '>=')
+    .replace(/≈/g, '~')
+    .replace(/∞/g, 'inf')
+    .replace(/µ/g, 'u')
+    .replace(/π/g, 'pi')
+    // Strip zero-width, byte order marks, and non-printable control codes
+    .replace(/[\u200B-\u200F\u2028-\u202F\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
     .replace(/🎓/g, '')
-    .replace(/✓/g, '[x]')
-    .replace(/✗|✕/g, '[ ]')
+    .replace(/[ℹ💡⚠️❗🚨📌📝⚡🎯🚀🔍]/g, '')
+    // Fallback for any other unsupported Unicode characters
     .replace(/[^\x00-\x7F\xA0-\xFF]/g, ' ');
 }
+
 
 interface InlineChunk {
   text: string;
@@ -152,34 +112,39 @@ function extractInlineChunks(tokens?: any[]): InlineChunk[] {
     tokenList: any[],
     inherited: { bold: boolean; italic: boolean; isCode: boolean; link: string | null }
   ) {
+    if (!tokenList || !Array.isArray(tokenList)) return;
+
     for (const t of tokenList) {
       if (!t) continue;
-      if (t.type === 'text') {
-        let raw = cleanPdfText(t.text || '');
-        // Strip residual unparsed markdown bold markers like **text**
-        if (raw.startsWith('**') && raw.endsWith('**') && raw.length > 4) {
-          raw = raw.slice(2, -2);
-          walk(marked.Lexer.lexInline(raw), { ...inherited, bold: true });
-          continue;
-        }
-        // Split by words while preserving spaces
-        const parts = raw.split(/(\s+)/);
-        for (const part of parts) {
-          if (!part) continue;
-          const isSpace = /^\s+$/.test(part);
-          chunks.push({
-            text: isSpace ? ' ' : part,
-            bold: inherited.bold,
-            italic: inherited.italic,
-            isCode: inherited.isCode,
-            link: inherited.link,
-            isSpace,
-          });
-        }
-      } else if (t.type === 'strong') {
-        walk(t.tokens || (t.text ? [{ type: 'text', text: t.text }] : []), { ...inherited, bold: true });
+
+      // Skip block-level tokens inside inline extractor to prevent markdown code leakage
+      if (
+        t.type === 'code' ||
+        t.type === 'list' ||
+        t.type === 'table' ||
+        t.type === 'blockquote' ||
+        t.type === 'hr' ||
+        t.type === 'space'
+      ) {
+        continue;
+      }
+
+      if (t.type === 'strong') {
+        const subTokens =
+          t.tokens && t.tokens.length > 0
+            ? t.tokens
+            : t.text
+            ? marked.Lexer.lexInline(t.text)
+            : [];
+        walk(subTokens, { ...inherited, bold: true });
       } else if (t.type === 'em') {
-        walk(t.tokens || (t.text ? [{ type: 'text', text: t.text }] : []), { ...inherited, italic: true });
+        const subTokens =
+          t.tokens && t.tokens.length > 0
+            ? t.tokens
+            : t.text
+            ? marked.Lexer.lexInline(t.text)
+            : [];
+        walk(subTokens, { ...inherited, italic: true });
       } else if (t.type === 'codespan') {
         const raw = cleanPdfText(t.text || '');
         const parts = raw.split(/(\s+)/);
@@ -196,21 +161,71 @@ function extractInlineChunks(tokens?: any[]): InlineChunk[] {
           });
         }
       } else if (t.type === 'link') {
-        walk(t.tokens || (t.text ? [{ type: 'text', text: t.text }] : []), { ...inherited, link: t.href || null });
+        const subTokens =
+          t.tokens && t.tokens.length > 0
+            ? t.tokens
+            : t.text
+            ? marked.Lexer.lexInline(t.text)
+            : [];
+        walk(subTokens, { ...inherited, link: t.href || inherited.link });
       } else if (t.type === 'del') {
-        walk(t.tokens || (t.text ? [{ type: 'text', text: t.text }] : []), inherited);
-      } else if (t.tokens) {
+        const subTokens =
+          t.tokens && t.tokens.length > 0
+            ? t.tokens
+            : t.text
+            ? marked.Lexer.lexInline(t.text)
+            : [];
+        walk(subTokens, inherited);
+      } else if (t.tokens && t.tokens.length > 0) {
+        // Recurse into nested token array
         walk(t.tokens, inherited);
+      } else if (t.type === 'text') {
+        const raw = t.text || '';
+        // If text contains unparsed markdown symbols (e.g. **bold**, *italic*, `code`), lex inline
+        if (/(\*\*|__|\*|_|`|\[|~~)/.test(raw)) {
+          const inlines = marked.Lexer.lexInline(raw);
+          if (inlines.length > 1 || (inlines.length === 1 && inlines[0].type !== 'text')) {
+            walk(inlines, inherited);
+            continue;
+          }
+        }
+        const cleaned = cleanPdfText(raw);
+        const parts = cleaned.split(/(\s+)/);
+        for (const part of parts) {
+          if (!part) continue;
+          const isSpace = /^\s+$/.test(part);
+          chunks.push({
+            text: isSpace ? ' ' : part,
+            bold: inherited.bold,
+            italic: inherited.italic,
+            isCode: inherited.isCode,
+            link: inherited.link,
+            isSpace,
+          });
+        }
       } else if (t.raw || t.text) {
-        const content = cleanPdfText(t.raw || t.text || '');
-        chunks.push({
-          text: content,
-          bold: inherited.bold,
-          italic: inherited.italic,
-          isCode: inherited.isCode,
-          link: inherited.link,
-          isSpace: /^\s+$/.test(content),
-        });
+        const raw = t.raw || t.text || '';
+        if (/(\*\*|__|\*|_|`|\[|~~)/.test(raw)) {
+          const inlines = marked.Lexer.lexInline(raw);
+          if (inlines.length > 1 || (inlines.length === 1 && inlines[0].type !== 'text')) {
+            walk(inlines, inherited);
+            continue;
+          }
+        }
+        const cleaned = cleanPdfText(raw);
+        const parts = cleaned.split(/(\s+)/);
+        for (const part of parts) {
+          if (!part) continue;
+          const isSpace = /^\s+$/.test(part);
+          chunks.push({
+            text: isSpace ? ' ' : part,
+            bold: inherited.bold,
+            italic: inherited.italic,
+            isCode: inherited.isCode,
+            link: inherited.link,
+            isSpace,
+          });
+        }
       }
     }
   }
@@ -402,9 +417,11 @@ export async function convertMarkdownToPdf(
         setFont(item.style, item.size, item.font);
 
         if (item.isCode) {
-          // Inline Code: render soft background pill
-          doc.setFillColor(241, 245, 249);
-          doc.roundedRect(curX - 0.4, currentY - item.size * 0.28, item.width + 0.8, item.size * 0.38, 0.4, 0.4, 'F');
+          // Inline Code: render soft background pill (only for non-space words)
+          if (!item.isSpace) {
+            doc.setFillColor(241, 245, 249);
+            doc.roundedRect(curX - 0.4, currentY - item.size * 0.28, item.width + 0.8, item.size * 0.38, 0.4, 0.4, 'F');
+          }
           doc.setTextColor(153, 27, 27); // Dark red for code
         } else if (item.link) {
           doc.setTextColor(37, 99, 235); // Blue
@@ -429,11 +446,262 @@ export async function convertMarkdownToPdf(
     return lines.length * lineHeightMm;
   };
 
-  // 4. Parse Markdown into Abstract Syntax Tree (AST) tokens
-  const cleanMd = cleanPdfText(markdownText);
-  const tokens = marked.lexer(cleanMd);
+  // 4. Render Code Block (Mermaid Diagram or Formatted Syntax Box with Pagination)
+  const renderCodeBlock = async (
+    codeText: string,
+    lang: string | undefined,
+    startX = MARGIN_LEFT,
+    blockWidth = CONTENT_WIDTH
+  ) => {
+    const isMermaid = (lang && /mermaid/i.test(lang)) || isMermaidCode(codeText);
 
-  // 5. Main Sequential Vector Layout Engine
+    if (isMermaid) {
+      try {
+        const svgMarkup = await renderMermaidSvg(codeText);
+        const pngResult = await rasterizeSvgToPngDataUrl(svgMarkup);
+
+        if (pngResult && pngResult.width > 0 && pngResult.height > 0) {
+          const maxW = blockWidth - 4;
+          const maxH = PAGE_HEIGHT - MARGIN_TOP - MARGIN_BOTTOM - 20;
+          const aspect = pngResult.height / pngResult.width;
+          let renderW = Math.min(maxW, pngResult.width * 0.264583);
+          if (renderW < 100) renderW = Math.min(maxW, 140);
+          let renderH = renderW * aspect;
+
+          if (renderH > maxH) {
+            renderH = maxH;
+            renderW = renderH / aspect;
+          }
+
+          checkPageBreak(renderH + 10);
+
+          // Diagram background card
+          doc.setFillColor(255, 255, 255);
+          doc.setDrawColor(226, 232, 240);
+          doc.setLineWidth(0.3);
+          doc.roundedRect(startX, currentY, blockWidth, renderH + 8, 2, 2, 'FD');
+
+          const imgX = startX + (blockWidth - renderW) / 2;
+          doc.addImage(pngResult.dataUrl, 'PNG', imgX, currentY + 4, renderW, renderH, undefined, 'FAST');
+
+          currentY += renderH + 12;
+          return;
+        }
+      } catch (e) {
+        console.warn('Mermaid PDF render fallback to code:', e);
+      }
+    }
+
+    // Standard Code Block
+    const rawLines = (codeText || '').split('\n');
+    const cleanedRawLines = rawLines.map((rawLine) =>
+      cleanPdfText(rawLine).replace(/\t/g, '    ')
+    );
+
+    // Detect if this block contains ASCII box drawings, architecture diagrams, arrows, or tables
+    const isAsciiDiagram = cleanedRawLines.some(
+      (line) =>
+        /^[+\-|│─┌┐└┘═║╔╗╚╝\s]{4,}/.test(line) ||
+        /[+\-|│─]{3,}/.test(line) ||
+        /\|.*\|.*\|/.test(line) ||
+        /\+[-=+]+\+/.test(line) ||
+        /\[.*\]\s*->\s*\[.*\]/.test(line) ||
+        /--+>/.test(line)
+    );
+
+    const maxTextWidth = blockWidth - 8;
+
+    // Measure maximum line text width at base 8.5 pt font
+    setFont('normal', 8.5, 'courier');
+    let maxLineWidthAtBase = 0;
+    for (const line of cleanedRawLines) {
+      const w = doc.getTextWidth(line);
+      if (w > maxLineWidthAtBase) maxLineWidthAtBase = w;
+    }
+
+    // Dynamic auto-scaling font size to ensure code / diagram fits without line wrapping
+    let codeFontSize = 8.5;
+    if (maxLineWidthAtBase > maxTextWidth) {
+      // Calculate font size that fits maxLineWidth into maxTextWidth with a 2% buffer
+      const scaleRatio = (maxTextWidth * 0.98) / maxLineWidthAtBase;
+      const calculatedPt = 8.5 * scaleRatio;
+      // For diagrams, allow scaling down to 4.2pt so up to 135+ chars fit per line!
+      const minPt = isAsciiDiagram ? 4.2 : 5.5;
+      codeFontSize = Math.max(minPt, Math.min(8.5, Math.floor(calculatedPt * 10) / 10));
+    }
+
+    setFont('normal', codeFontSize, 'courier');
+    const lineHeight = Math.max(2.6, codeFontSize * 0.48);
+
+    const wrappedLines: string[] = [];
+    for (const cleanLine of cleanedRawLines) {
+      if (doc.getTextWidth(cleanLine) <= maxTextWidth) {
+        wrappedLines.push(cleanLine);
+      } else {
+        // For ASCII diagrams, do not split/wrap lines if possible, because wrapping shatters the box grid
+        if (isAsciiDiagram) {
+          wrappedLines.push(cleanLine);
+        } else {
+          const subLines = doc.splitTextToSize(cleanLine, maxTextWidth);
+          wrappedLines.push(...subLines);
+        }
+      }
+    }
+
+    // Continuous flow: remove blank page concept by avoiding premature page breaks.
+    // Fill current page with code lines and flow seamlessly across page boundaries.
+    const minStartRoom = lineHeight + 7.0;
+    if (MAX_CONTENT_Y - currentY < minStartRoom) {
+      doc.addPage('a4', 'portrait');
+      currentY = MARGIN_TOP;
+    }
+
+    // Multi-page segmented rendering
+    let lineIdx = 0;
+    while (lineIdx < wrappedLines.length) {
+      const pageRemaining = MAX_CONTENT_Y - currentY;
+      const linesPossible = Math.max(1, Math.floor((pageRemaining - 8.0) / lineHeight));
+      const countThisPage = Math.min(linesPossible, wrappedLines.length - lineIdx);
+      const boxHeightThisPage = countThisPage * lineHeight + 6.0;
+
+      const boxStartY = currentY;
+
+      // Draw background container
+      doc.setFillColor(codeBgRgb[0], codeBgRgb[1], codeBgRgb[2]);
+      doc.setDrawColor(226, 232, 240);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(startX, boxStartY, blockWidth, boxHeightThisPage, 1.5, 1.5, 'FD');
+
+      // Left Accent Line
+      doc.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+      doc.rect(startX, boxStartY, 1.2, boxHeightThisPage, 'F');
+
+      setFont('normal', codeFontSize, 'courier');
+      doc.setTextColor(15, 23, 42);
+
+      let textY = boxStartY + codeFontSize * 0.38 + 1.2;
+      for (let l = 0; l < countThisPage; l++) {
+        const line = wrappedLines[lineIdx + l];
+        doc.text(line, startX + 3.5, textY);
+        textY += lineHeight;
+      }
+
+      lineIdx += countThisPage;
+
+      if (lineIdx < wrappedLines.length) {
+        doc.addPage('a4', 'portrait');
+        currentY = MARGIN_TOP;
+      } else {
+        // Final segment: advance currentY beyond the bottom of the container with proper margin!
+        currentY = boxStartY + boxHeightThisPage + 4.5;
+      }
+    }
+  };
+
+  /**
+   * Helper to load, scale, and render images (from URLs, base64, or markdown tokens)
+   */
+  const renderImageBlock = async (imgSrc: string, altText?: string, titleText?: string): Promise<boolean> => {
+    try {
+      const imgResult = await loadImageData(imgSrc);
+      if (!imgResult || imgResult.width <= 0 || imgResult.height <= 0) return false;
+
+      const aspect = imgResult.height / imgResult.width;
+      let renderW = Math.min(CONTENT_WIDTH, imgResult.width * 0.264583);
+      if (renderW > CONTENT_WIDTH) renderW = CONTENT_WIDTH;
+      if (renderW < 75 && imgResult.width > 240) renderW = Math.min(CONTENT_WIDTH, 140);
+      let renderH = renderW * aspect;
+
+      const maxH = 175;
+      if (renderH > maxH) {
+        renderH = maxH;
+        renderW = renderH / aspect;
+      }
+
+      const caption = titleText || altText;
+      const neededHeight = renderH + (caption ? 16 : 8);
+      checkPageBreak(neededHeight);
+
+      const imgX = MARGIN_LEFT + (CONTENT_WIDTH - renderW) / 2;
+
+      // Image container border
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(226, 232, 240);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(imgX - 0.5, currentY - 0.5, renderW + 1, renderH + 1, 1.2, 1.2, 'FD');
+
+      doc.addImage(imgResult.dataUrl, imgResult.format, imgX, currentY, renderW, renderH, undefined, 'FAST');
+      currentY += renderH + 3.5;
+
+      if (caption && caption.trim().length > 0) {
+        setFont('italic', 8.5, baseFont);
+        doc.setTextColor(100, 116, 139);
+        const cleanCaption = cleanPdfText(caption.trim());
+        const capLines = doc.splitTextToSize(cleanCaption, renderW + 15);
+        for (const cl of capLines) {
+          doc.text(cl, MARGIN_LEFT + CONTENT_WIDTH / 2, currentY, { align: 'center' });
+          currentY += 3.8;
+        }
+      }
+      currentY += 4.0;
+      return true;
+    } catch (e) {
+      console.warn('PDF image rendering error:', e);
+      return false;
+    }
+  };
+
+  // 5. Parse Markdown into Abstract Syntax Tree (AST) tokens using normalized Markdown text
+  const normalizedMarkdown = normalizeMermaidInMarkdown(markdownText);
+  const tokens = marked.lexer(normalizedMarkdown);
+
+  // Helper to format tokens into wrapped lines with exact widths and styles
+  const formatTokensToWrappedLines = (
+    tokenList: any[],
+    maxWidth: number,
+    fontSizePt = settings.fontSizePt || 10,
+    forceItalic = false
+  ) => {
+    const chunks = extractInlineChunks(tokenList);
+    if (chunks.length === 0) return [];
+
+    const measuredChunks = chunks.map((c) => {
+      const style: 'normal' | 'bold' | 'italic' | 'bolditalic' =
+        c.bold && (c.italic || forceItalic)
+          ? 'bolditalic'
+          : c.bold
+          ? 'bold'
+          : c.italic || forceItalic
+          ? 'italic'
+          : 'normal';
+      const font = c.isCode ? 'courier' : baseFont;
+      const size = c.isCode ? fontSizePt * 0.92 : fontSizePt;
+      setFont(style, size, font);
+      const width = doc.getTextWidth(c.text);
+      return { ...c, width, style, font, size };
+    });
+
+    const lines: (typeof measuredChunks)[] = [];
+    let curLine: typeof measuredChunks = [];
+    let curLineWidth = 0;
+
+    for (const chunk of measuredChunks) {
+      if (curLineWidth + chunk.width > maxWidth && curLine.length > 0) {
+        lines.push(curLine);
+        curLine = chunk.isSpace ? [] : [chunk];
+        curLineWidth = chunk.isSpace ? 0 : chunk.width;
+      } else {
+        curLine.push(chunk);
+        curLineWidth += chunk.width;
+      }
+    }
+    if (curLine.length > 0) {
+      lines.push(curLine);
+    }
+    return lines;
+  };
+
+  // 6. Main Sequential Vector Layout Engine
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
 
@@ -442,41 +710,59 @@ export async function convertMarkdownToPdf(
       const headingTokens = token.tokens || [{ type: 'text', text: token.text }];
 
       if (depth === 1) {
-        checkPageBreak(25);
-        if (currentY > MARGIN_TOP) currentY += 4;
+        checkPageBreak(16);
+        if (currentY > MARGIN_TOP) currentY += 4.0;
 
         renderInlineParagraph(headingTokens, MARGIN_LEFT, CONTENT_WIDTH, 17, 1.25, primaryRgb, 'bold');
 
-        // Crisp underline positioned safely 2.5mm below text baseline (No Descender Clipping!)
+        // Crisp underline positioned safely below text baseline (No Descender Clipping!)
         doc.setDrawColor(203, 213, 225);
         doc.setLineWidth(0.35);
-        doc.line(MARGIN_LEFT, currentY - 0.5, MARGIN_LEFT + CONTENT_WIDTH, currentY - 0.5);
+        doc.line(MARGIN_LEFT, currentY + 0.5, MARGIN_LEFT + CONTENT_WIDTH, currentY + 0.5);
         currentY += 4.5;
       } else if (depth === 2) {
-        checkPageBreak(18);
-        if (currentY > MARGIN_TOP) currentY += 3.5;
+        checkPageBreak(12);
+        if (currentY > MARGIN_TOP) currentY += 3.2;
 
         renderInlineParagraph(headingTokens, MARGIN_LEFT, CONTENT_WIDTH, 13.5, 1.25, secondaryRgb, 'bold');
         currentY += 2.5;
       } else if (depth === 3) {
-        checkPageBreak(14);
-        if (currentY > MARGIN_TOP) currentY += 3;
+        checkPageBreak(10);
+        if (currentY > MARGIN_TOP) currentY += 2.5;
 
         renderInlineParagraph(headingTokens, MARGIN_LEFT, CONTENT_WIDTH, 11.5, 1.25, [30, 41, 59], 'bold');
-        currentY += 2;
+        currentY += 2.0;
       } else {
-        checkPageBreak(12);
-        if (currentY > MARGIN_TOP) currentY += 2;
+        checkPageBreak(8);
+        if (currentY > MARGIN_TOP) currentY += 2.0;
 
         renderInlineParagraph(headingTokens, MARGIN_LEFT, CONTENT_WIDTH, 10.5, 1.25, [51, 65, 85], 'bold');
-        currentY += 1.5;
+        currentY += 2.0;
+      }
+    } else if (token.type === 'image') {
+      const imgToken = token as any;
+      await renderImageBlock(imgToken.href, imgToken.text, imgToken.title);
+    } else if (token.type === 'html') {
+      const imgInfo = extractImageInfoFromHtml(token.text);
+      if (imgInfo) {
+        await renderImageBlock(imgInfo.src, imgInfo.alt, imgInfo.title);
       }
     } else if (token.type === 'paragraph') {
-      checkPageBreak(10);
+      if (isMermaidCode(token.text || '')) {
+        if (currentY > MARGIN_TOP) currentY += 1.5;
+        await renderCodeBlock(token.text || '', 'mermaid', MARGIN_LEFT, CONTENT_WIDTH);
+        continue;
+      }
+      const imgInfo = extractImageInfoFromToken(token);
+      if (imgInfo) {
+        const didRender = await renderImageBlock(imgInfo.src, imgInfo.alt, imgInfo.title);
+        if (didRender) continue;
+      }
+      checkPageBreak(5);
       renderInlineParagraph(token.tokens || [{ type: 'text', text: token.text }], MARGIN_LEFT, CONTENT_WIDTH);
-      currentY += 2.5;
+      currentY += 3.0;
     } else if (token.type === 'list') {
-      const renderList = (listToken: Tokens.List, nestLevel = 0) => {
+      const renderList = async (listToken: Tokens.List, nestLevel = 0) => {
         const isOrdered = listToken.ordered;
         const startNum = listToken.start || 1;
         const baseIndent = MARGIN_LEFT + 2 + nestLevel * 6;
@@ -488,29 +774,22 @@ export async function convertMarkdownToPdf(
           const isTask = typeof item.checked === 'boolean';
           const indentX = baseIndent;
 
-          // Separate inline content from nested sub-lists
-          const inlineTokens: any[] = [];
-          const nestedLists: Tokens.List[] = [];
+          // Identify all sub-tokens inside this list item
+          const itemTokens: any[] =
+            item.tokens && item.tokens.length > 0
+              ? (item.tokens as any[])
+              : [{ type: 'text', text: item.text }];
 
-          if (item.tokens) {
-            for (const sub of item.tokens) {
-              if (sub.type === 'list') {
-                nestedLists.push(sub as Tokens.List);
-              } else {
-                inlineTokens.push(sub);
-              }
-            }
-          } else {
-            inlineTokens.push({ type: 'text', text: item.text });
-          }
+          const firstToken: any = itemTokens[0];
+          const subsequentTokens: any[] = itemTokens.slice(1);
 
+          let textX = indentX;
           if (isTask) {
             // Checkbox Task Item: Draw Crisp Vector Checkbox Square
             const boxSize = 3.5;
             const boxY = currentY - 2.8;
 
             if (item.checked) {
-              // Checked Box (Blue fill with white vector checkmark)
               doc.setFillColor(37, 99, 235);
               doc.setDrawColor(37, 99, 235);
               doc.setLineWidth(0.2);
@@ -522,157 +801,376 @@ export async function convertMarkdownToPdf(
               doc.line(indentX + 0.8, boxY + 1.8, indentX + 1.4, boxY + 2.6);
               doc.line(indentX + 1.4, boxY + 2.6, indentX + 2.7, boxY + 0.9);
             } else {
-              // Unchecked Box (Light gray rounded border)
               doc.setFillColor(255, 255, 255);
               doc.setDrawColor(148, 163, 184);
               doc.setLineWidth(0.3);
               doc.roundedRect(indentX, boxY, boxSize, boxSize, 0.6, 0.6, 'FD');
             }
 
-            // Render item text with proper hanging indent
-            const textX = indentX + 5.5;
-            const textWidth = CONTENT_WIDTH - (textX - MARGIN_LEFT);
-            renderInlineParagraph(inlineTokens, textX, textWidth);
+            textX = indentX + 5.5;
           } else if (isOrdered) {
             // Numbered list (e.g. "1. ")
             setFont('bold', settings.fontSizePt || 10, baseFont);
             doc.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
             const numLabel = `${startNum + itemIdx}.`;
             doc.text(numLabel, indentX, currentY);
-
-            const textX = indentX + 6.5;
-            const textWidth = CONTENT_WIDTH - (textX - MARGIN_LEFT);
-            renderInlineParagraph(inlineTokens, textX, textWidth);
+            textX = indentX + 6.5;
           } else {
             // Bullet list (Crisp Vector Bullet Dot)
             doc.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
             doc.circle(indentX + 1.6, currentY - 1.2, 0.75, 'F');
-
-            const textX = indentX + 5;
-            const textWidth = CONTENT_WIDTH - (textX - MARGIN_LEFT);
-            renderInlineParagraph(inlineTokens, textX, textWidth);
+            textX = indentX + 5;
           }
 
-          currentY += 1.5;
+          const textWidth = CONTENT_WIDTH - (textX - MARGIN_LEFT);
 
-          // Render nested sub-lists with increased indentation
-          for (const nested of nestedLists) {
-            renderList(nested, nestLevel + 1);
+          // Render the primary inline token
+          if (firstToken.type === 'code') {
+            await renderCodeBlock(firstToken.text || '', firstToken.lang, textX, textWidth);
+          } else if (firstToken.tokens && firstToken.tokens.length > 0) {
+            renderInlineParagraph(firstToken.tokens, textX, textWidth);
+          } else {
+            renderInlineParagraph([firstToken], textX, textWidth);
           }
+
+          // Render any subsequent block tokens inside this item (e.g. nested code blocks, sublists, paragraphs)
+          for (const sub of subsequentTokens) {
+            if (sub.type === 'code') {
+              currentY += 1.5;
+              await renderCodeBlock(sub.text || '', sub.lang, textX, textWidth);
+            } else if (sub.type === 'list') {
+              currentY += 1.5;
+              await renderList(sub as Tokens.List, nestLevel + 1);
+            } else if (sub.type === 'paragraph' || sub.type === 'text') {
+              currentY += 1.5;
+              renderInlineParagraph(sub.tokens || [{ type: 'text', text: sub.text }], textX, textWidth);
+            } else if (sub.type === 'blockquote') {
+              currentY += 1.5;
+              renderInlineParagraph(sub.tokens || [{ type: 'text', text: sub.text }], textX + 2, textWidth - 2, undefined, undefined, [75, 85, 99], 'italic');
+            }
+          }
+
+          currentY += 2.0;
         }
-        if (nestLevel === 0) currentY += 2;
+        if (nestLevel === 0) currentY += 3.0;
       };
 
-      renderList(token as Tokens.List, 0);
+      await renderList(token as Tokens.List, 0);
     } else if (token.type === 'blockquote') {
-      checkPageBreak(18);
-      const bqTokens = token.tokens || [{ type: 'paragraph', tokens: [{ type: 'text', text: token.text }] }];
+      const rawText = token.text || token.raw || '';
 
-      const startBqY = currentY;
-      const bqPaddingLeft = 4.5;
-      const bqTextX = MARGIN_LEFT + bqPaddingLeft;
-      const bqTextWidth = CONTENT_WIDTH - bqPaddingLeft - 2;
+      // Check for GitHub Callout / Alert: [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]
+      const alertMatch = rawText.match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*([^\n\r]*))?/i);
+      const isAlert = !!alertMatch;
+      const alertType = isAlert ? alertMatch[1].toLowerCase() : '';
+      let alertTitleCandidate = isAlert && alertMatch[2] ? alertMatch[2].trim() : '';
 
-      // Extract raw or sub-token text to measure approximate height
-      const rawText = token.text || '';
-      setFont('italic', settings.fontSizePt || 10, baseFont);
-      const bqLines = doc.splitTextToSize(rawText, bqTextWidth);
-      const approxHeight = Math.max(bqLines.length * 4.8 + 3, 10);
+      interface AlertTheme {
+        label: string;
+        borderColor: [number, number, number];
+        bgColor: [number, number, number];
+        titleColor: [number, number, number];
+        iconSymbol: string;
+      }
 
-      // Background soft fill
-      doc.setFillColor(248, 250, 252);
-      doc.roundedRect(MARGIN_LEFT, startBqY - 2.5, CONTENT_WIDTH, approxHeight, 1.5, 1.5, 'F');
+      const alertThemes: Record<string, AlertTheme> = {
+        note: {
+          label: 'Note',
+          borderColor: [37, 99, 235], // Blue
+          bgColor: [239, 246, 255],
+          titleColor: [29, 78, 216],
+          iconSymbol: 'i',
+        },
+        tip: {
+          label: 'Tip',
+          borderColor: [5, 150, 105], // Emerald
+          bgColor: [236, 253, 245],
+          titleColor: [4, 120, 87],
+          iconSymbol: '*',
+        },
+        important: {
+          label: 'Important',
+          borderColor: [124, 58, 237], // Purple
+          bgColor: [245, 243, 255],
+          titleColor: [109, 40, 217],
+          iconSymbol: '!',
+        },
+        warning: {
+          label: 'Warning',
+          borderColor: [217, 119, 6], // Amber
+          bgColor: [255, 251, 235],
+          titleColor: [180, 83, 9],
+          iconSymbol: '!',
+        },
+        caution: {
+          label: 'Caution',
+          borderColor: [220, 38, 38], // Rose/Red
+          bgColor: [254, 242, 242],
+          titleColor: [185, 28, 28],
+          iconSymbol: 'x',
+        },
+      };
 
-      // Left Accent Bar (Primary Color)
-      doc.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      doc.rect(MARGIN_LEFT, startBqY - 2.5, 1.3, approxHeight, 'F');
+      const theme: AlertTheme = isAlert && alertThemes[alertType]
+        ? alertThemes[alertType]
+        : {
+            label: '',
+            borderColor: primaryRgb,
+            bgColor: [248, 250, 252],
+            titleColor: primaryRgb,
+            iconSymbol: '',
+          };
 
-      // Render tokens inside blockquote with italic font
+      const bqTokens = token.tokens && token.tokens.length > 0
+        ? [...token.tokens]
+        : [{ type: 'paragraph', tokens: [{ type: 'text', text: token.text || '' }] }];
+
+      // Remove the [!NOTE] tag from the first paragraph
+      if (isAlert && bqTokens.length > 0) {
+        const first = bqTokens[0] as any;
+        if (first.tokens && first.tokens.length > 0) {
+          const firstSub = first.tokens[0];
+          if (firstSub && typeof firstSub.text === 'string') {
+            firstSub.text = firstSub.text.replace(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*[^\n\r]*)?[\r\n]*/i, '');
+          }
+          if (firstSub && !firstSub.text?.trim() && first.tokens.length > 1) {
+            first.tokens.shift();
+          }
+          // If the next token is strong, e.g. **Summary Takeaways**, extract it as the title candidate
+          if (!alertTitleCandidate && first.tokens[0]?.type === 'strong') {
+            const strongTok = first.tokens.shift();
+            alertTitleCandidate = strongTok.text || (strongTok.tokens ? strongTok.tokens.map((t: any) => t.text).join('') : '');
+          }
+        } else if (typeof first.text === 'string') {
+          first.text = first.text.replace(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*[^\n\r]*)?[\r\n]*/i, '');
+        }
+      }
+
+      const alertFinalTitle = isAlert
+        ? alertTitleCandidate ? `${theme.label}: ${alertTitleCandidate}` : theme.label
+        : '';
+
+      const padLeft = 6.0;
+      const padRight = 4.5;
+      const padTop = 4.0;
+      const padBottom = 4.0;
+      const bqTextWidth = CONTENT_WIDTH - padLeft - padRight;
+      const fontSizePt = settings.fontSizePt || 10;
+      const lineHeightMm = fontSizePt * 0.3528 * (settings.lineSpacing || 1.32);
+      const headerHeight = isAlert ? 7.0 : 0;
+
+      // Extract lines for each paragraph
+      const paragraphLineGroups: (ReturnType<typeof formatTokensToWrappedLines>)[] = [];
+
       for (const sub of bqTokens) {
         const subAny = sub as any;
+        let subTokens: any[] = [];
         if (subAny.type === 'paragraph' && subAny.tokens) {
-          renderInlineParagraph(subAny.tokens, bqTextX, bqTextWidth, undefined, undefined, [75, 85, 99], 'italic');
+          subTokens = subAny.tokens;
+        } else if (subAny.tokens && subAny.tokens.length > 0) {
+          subTokens = subAny.tokens;
         } else {
-          setFont('italic', settings.fontSizePt || 10, baseFont);
-          doc.setTextColor(75, 85, 99);
-          const rawContent = subAny.raw || subAny.text || '';
-          const split = doc.splitTextToSize(rawContent, bqTextWidth);
-          for (const line of split) {
-            checkPageBreak(5);
-            doc.text(line, bqTextX, currentY);
-            currentY += 4.8;
+          const raw = subAny.text || subAny.raw || '';
+          if (raw.trim()) {
+            subTokens = marked.Lexer.lexInline(raw);
+          }
+        }
+
+        if (subTokens.length > 0) {
+          const lines = formatTokensToWrappedLines(subTokens, bqTextWidth, fontSizePt, !isAlert);
+          if (lines.length > 0) {
+            paragraphLineGroups.push(lines);
           }
         }
       }
 
-      currentY += 3.5;
+      // If no lines found, fallback to raw text
+      if (paragraphLineGroups.length === 0 && rawText.trim()) {
+        const cleaned = cleanPdfText(rawText.replace(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i, '').trim());
+        if (cleaned) {
+          const fallbackTokens = marked.Lexer.lexInline(cleaned);
+          const lines = formatTokensToWrappedLines(fallbackTokens, bqTextWidth, fontSizePt, !isAlert);
+          if (lines.length > 0) paragraphLineGroups.push(lines);
+        }
+      }
+
+      // Calculate total height of blockquote
+      let totalLinesCount = 0;
+      for (const group of paragraphLineGroups) {
+        totalLinesCount += group.length;
+      }
+      const paragraphGapsCount = Math.max(0, paragraphLineGroups.length - 1);
+      const totalBlockHeight = padTop + headerHeight + (totalLinesCount * lineHeightMm) + (paragraphGapsCount * 2.2) + padBottom;
+
+      const maxPageRoom = MAX_CONTENT_Y - MARGIN_TOP;
+
+      // CASE A: The blockquote fits entirely on the current page
+      if (currentY + totalBlockHeight <= MAX_CONTENT_Y) {
+        const boxStartY = currentY;
+
+        // Draw background container
+        doc.setFillColor(theme.bgColor[0], theme.bgColor[1], theme.bgColor[2]);
+        doc.setDrawColor(226, 232, 240);
+        doc.setLineWidth(0.25);
+        doc.roundedRect(MARGIN_LEFT, boxStartY, CONTENT_WIDTH, totalBlockHeight, 1.5, 1.5, 'FD');
+
+        // Draw left accent bar
+        doc.setFillColor(theme.borderColor[0], theme.borderColor[1], theme.borderColor[2]);
+        doc.rect(MARGIN_LEFT, boxStartY, 1.5, totalBlockHeight, 'F');
+
+        let drawY = boxStartY + padTop + 2.5;
+
+        // Render Callout Header
+        if (isAlert) {
+          const badgeX = MARGIN_LEFT + padLeft;
+          const badgeY = drawY - 0.8;
+
+          // Vector badge circle
+          doc.setFillColor(theme.borderColor[0], theme.borderColor[1], theme.borderColor[2]);
+          doc.circle(badgeX + 1.8, badgeY + 1.2, 2.0, 'F');
+
+          // Vector badge symbol
+          setFont('bold', 7.5, 'helvetica');
+          doc.setTextColor(255, 255, 255);
+          doc.text(theme.iconSymbol, badgeX + 1.8, badgeY + 2.0, { align: 'center' });
+
+          // Callout Title
+          setFont('bold', 9.5, baseFont);
+          doc.setTextColor(theme.titleColor[0], theme.titleColor[1], theme.titleColor[2]);
+          doc.text(cleanPdfText(alertFinalTitle), badgeX + 5.2, badgeY + 2.0);
+
+          drawY += headerHeight;
+        }
+
+        // Render Paragraph Lines
+        for (let gIdx = 0; gIdx < paragraphLineGroups.length; gIdx++) {
+          if (gIdx > 0) drawY += 2.2;
+          const lines = paragraphLineGroups[gIdx];
+
+          for (const line of lines) {
+            let curX = MARGIN_LEFT + padLeft;
+            for (const item of line) {
+              setFont(item.style, item.size, item.font);
+
+              if (item.isCode) {
+                if (!item.isSpace) {
+                  doc.setFillColor(241, 245, 249);
+                  doc.roundedRect(curX - 0.4, drawY - item.size * 0.28, item.width + 0.8, item.size * 0.38, 0.4, 0.4, 'F');
+                }
+                doc.setTextColor(153, 27, 27);
+              } else if (item.link) {
+                doc.setTextColor(37, 99, 235);
+              } else if (isAlert) {
+                doc.setTextColor(30, 41, 59); // Crisp slate-800 for callouts
+              } else {
+                doc.setTextColor(71, 85, 105); // Slate-600 italic for regular quotes
+              }
+
+              doc.text(item.text, curX, drawY);
+
+              if (item.link) {
+                doc.link(curX, drawY - item.size * 0.35, item.width, item.size * 0.4, { url: item.link });
+              }
+
+              curX += item.width;
+            }
+            drawY += lineHeightMm;
+          }
+        }
+
+        // Advance currentY beyond the container with consistent rhythm
+        currentY = boxStartY + totalBlockHeight + 4.5;
+      } else {
+        // CASE B: Massive blockquote spanning multiple pages
+        const allLines: (typeof paragraphLineGroups[0][0])[] = [];
+        for (let gIdx = 0; gIdx < paragraphLineGroups.length; gIdx++) {
+          allLines.push(...paragraphLineGroups[gIdx]);
+        }
+
+        const minBlockquoteStart = padTop + padBottom + (isAlert ? headerHeight : 0) + lineHeightMm * 1.5;
+        if (MAX_CONTENT_Y - currentY < minBlockquoteStart) {
+          doc.addPage('a4', 'portrait');
+          currentY = MARGIN_TOP;
+        }
+
+        let lineIdx = 0;
+        let isFirstSegment = true;
+
+        while (lineIdx < allLines.length) {
+          const segHeaderH = isFirstSegment && isAlert ? headerHeight : 0;
+          const spaceLeft = MAX_CONTENT_Y - currentY - padTop - padBottom - segHeaderH;
+          const linesThisSeg = Math.max(1, Math.min(Math.floor(spaceLeft / lineHeightMm), allLines.length - lineIdx));
+          const segHeight = padTop + segHeaderH + (linesThisSeg * lineHeightMm) + padBottom;
+
+          const segStartY = currentY;
+
+          // Draw container for this page segment
+          doc.setFillColor(theme.bgColor[0], theme.bgColor[1], theme.bgColor[2]);
+          doc.setDrawColor(226, 232, 240);
+          doc.setLineWidth(0.25);
+          doc.roundedRect(MARGIN_LEFT, segStartY, CONTENT_WIDTH, segHeight, 1.5, 1.5, 'FD');
+
+          doc.setFillColor(theme.borderColor[0], theme.borderColor[1], theme.borderColor[2]);
+          doc.rect(MARGIN_LEFT, segStartY, 1.5, segHeight, 'F');
+
+          let drawY = segStartY + padTop + 2.5;
+
+          if (isFirstSegment && isAlert) {
+            const badgeX = MARGIN_LEFT + padLeft;
+            const badgeY = drawY - 0.8;
+
+            doc.setFillColor(theme.borderColor[0], theme.borderColor[1], theme.borderColor[2]);
+            doc.circle(badgeX + 1.8, badgeY + 1.2, 2.0, 'F');
+
+            setFont('bold', 7.5, 'helvetica');
+            doc.setTextColor(255, 255, 255);
+            doc.text(theme.iconSymbol, badgeX + 1.8, badgeY + 2.0, { align: 'center' });
+
+            setFont('bold', 9.5, baseFont);
+            doc.setTextColor(theme.titleColor[0], theme.titleColor[1], theme.titleColor[2]);
+            doc.text(cleanPdfText(alertFinalTitle), badgeX + 5.2, badgeY + 2.0);
+
+            drawY += headerHeight;
+          }
+
+          for (let l = 0; l < linesThisSeg; l++) {
+            const line = allLines[lineIdx + l];
+            let curX = MARGIN_LEFT + padLeft;
+            for (const item of line) {
+              setFont(item.style, item.size, item.font);
+              if (item.isCode) {
+                if (!item.isSpace) {
+                  doc.setFillColor(241, 245, 249);
+                  doc.roundedRect(curX - 0.4, drawY - item.size * 0.28, item.width + 0.8, item.size * 0.38, 0.4, 0.4, 'F');
+                }
+                doc.setTextColor(153, 27, 27);
+              } else if (item.link) {
+                doc.setTextColor(37, 99, 235);
+              } else if (isAlert) {
+                doc.setTextColor(30, 41, 59);
+              } else {
+                doc.setTextColor(71, 85, 105);
+              }
+              doc.text(item.text, curX, drawY);
+              curX += item.width;
+            }
+            drawY += lineHeightMm;
+          }
+
+          lineIdx += linesThisSeg;
+          isFirstSegment = false;
+
+          if (lineIdx < allLines.length) {
+            doc.addPage('a4', 'portrait');
+            currentY = MARGIN_TOP;
+          } else {
+            currentY = segStartY + segHeight + 4.5;
+          }
+        }
+      }
     } else if (token.type === 'code') {
-      const codeText = token.text || '';
-      const isMermaid = token.lang === 'mermaid' || isMermaidCode(codeText);
-
-      if (isMermaid) {
-        // Render Mermaid Diagram as vector-crisp high-DPI image
-        try {
-          const svgMarkup = await renderMermaidSvg(codeText);
-          const pngResult = await svgToPngDataUrl(svgMarkup);
-
-          if (pngResult) {
-            // Scale diagram to fit page nicely
-            const maxW = CONTENT_WIDTH - 8;
-            const aspect = pngResult.height / pngResult.width;
-            let renderW = Math.min(maxW, pngResult.width * 0.264583); // px to mm
-            if (renderW < 80) renderW = Math.min(maxW, 120);
-            const renderH = renderW * aspect;
-
-            checkPageBreak(renderH + 12);
-
-            // Container Frame
-            doc.setFillColor(248, 250, 252);
-            doc.setDrawColor(226, 232, 240);
-            doc.setLineWidth(0.3);
-            doc.roundedRect(MARGIN_LEFT, currentY, CONTENT_WIDTH, renderH + 8, 2, 2, 'FD');
-
-            // Embed Image
-            const imgX = MARGIN_LEFT + (CONTENT_WIDTH - renderW) / 2;
-            doc.addImage(pngResult.dataUrl, 'PNG', imgX, currentY + 4, renderW, renderH, undefined, 'FAST');
-
-            currentY += renderH + 14;
-            continue;
-          }
-        } catch (e) {
-          console.warn('Mermaid PDF render fallback to code:', e);
-        }
-      }
-
-      // Standard Code Block
-      const codeLines = codeText.split('\n');
-      const lineHeight = 4.2;
-      const boxHeight = codeLines.length * lineHeight + 6;
-
-      checkPageBreak(Math.min(boxHeight, 40));
-
-      const startCodeY = currentY;
-      // Container Background
-      doc.setFillColor(codeBgRgb[0], codeBgRgb[1], codeBgRgb[2]);
-      doc.setDrawColor(226, 232, 240);
-      doc.setLineWidth(0.3);
-      doc.roundedRect(MARGIN_LEFT, startCodeY - 2, CONTENT_WIDTH, boxHeight, 1.5, 1.5, 'FD');
-
-      // Left Accent Line
-      doc.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
-      doc.rect(MARGIN_LEFT, startCodeY - 2, 1.2, boxHeight, 'F');
-
-      // Render Code Lines
-      setFont('normal', 8.5, 'courier');
-      doc.setTextColor(15, 23, 42);
-
-      for (const line of codeLines) {
-        checkPageBreak(lineHeight);
-        doc.text(line.replace(/\t/g, '  '), MARGIN_LEFT + 3.5, currentY + 1.5);
-        currentY += lineHeight;
-      }
-
-      currentY += 4;
+      if (currentY > MARGIN_TOP) currentY += 1.5;
+      await renderCodeBlock(token.text || '', token.lang, MARGIN_LEFT, CONTENT_WIDTH);
     } else if (token.type === 'table') {
       const headers = token.header || [];
       const rows = token.rows || [];

@@ -2,6 +2,7 @@ import TurndownService from 'turndown';
 // @ts-ignore
 import { gfm } from 'turndown-plugin-gfm';
 import mammoth from 'mammoth';
+import { normalizeMermaidInMarkdown } from './mermaidRenderer';
 
 // Initialize Turndown service with GFM plugin for tables, strikethrough, etc.
 const turndownService = new TurndownService({
@@ -63,5 +64,5 @@ export async function convertDocxToMarkdown(arrayBuffer: ArrayBuffer): Promise<s
     .replace(/\n{3,}/g, '\n\n') // Remove excessive empty lines
     .trim();
 
-  return markdown;
+  return normalizeMermaidInMarkdown(markdown);
 }

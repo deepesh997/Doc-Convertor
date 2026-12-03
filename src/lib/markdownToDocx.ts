@@ -19,9 +19,126 @@ import {
   PageBreak,
   TabStopType,
   TabStopPosition,
+  ImageRun,
 } from 'docx';
 import { marked } from 'marked';
 import { DocxThemeSettings, DEFAULT_THEME_SETTINGS } from '../types';
+import { renderMermaidSvg, isMermaidCode, rasterizeSvgToPngDataUrl, normalizeMermaidInMarkdown } from './mermaidRenderer';
+import { loadImageData, extractImageInfoFromToken, extractImageInfoFromHtml } from './imageLoader';
+
+function dataUrlToUint8Array(dataUrl: string): Uint8Array {
+  const base64 = dataUrl.split(',')[1];
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function createDocxMermaidParagraph(codeText: string): Promise<Paragraph | null> {
+  try {
+    const svgMarkup = await renderMermaidSvg(codeText);
+    const pngResult = await rasterizeSvgToPngDataUrl(svgMarkup);
+    if (pngResult && pngResult.width > 0 && pngResult.height > 0) {
+      const maxW = 550; // max width in docx pt
+      const aspect = pngResult.height / pngResult.width;
+      let renderW = Math.min(maxW, pngResult.width * 0.6);
+      if (renderW < 240) renderW = Math.min(maxW, 360);
+      let renderH = renderW * aspect;
+
+      if (renderH > 520) {
+        renderH = 520;
+        renderW = renderH / aspect;
+      }
+
+      const imageBytes = dataUrlToUint8Array(pngResult.dataUrl);
+      return new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { before: 180, after: 180 },
+        children: [
+          new ImageRun({
+            data: imageBytes,
+            transformation: {
+              width: Math.round(renderW),
+              height: Math.round(renderH),
+            },
+            type: 'png',
+          }),
+        ],
+      });
+    }
+  } catch (e) {
+    console.warn('Mermaid DOCX render fallback to code:', e);
+  }
+  return null;
+}
+
+async function createDocxImageParagraphs(
+  imgSrc: string,
+  altText?: string,
+  titleText?: string,
+  settings: DocxThemeSettings = DEFAULT_THEME_SETTINGS
+): Promise<Paragraph[]> {
+  try {
+    const imgData = await loadImageData(imgSrc);
+    if (!imgData || imgData.width <= 0 || imgData.height <= 0) return [];
+
+    const imageBytes = dataUrlToUint8Array(imgData.dataUrl);
+    const maxW = 520;
+    const aspect = imgData.height / imgData.width;
+    let renderW = Math.min(maxW, imgData.width * 0.75);
+    if (renderW < 200 && imgData.width > 200) renderW = 380;
+    if (renderW > maxW) renderW = maxW;
+    let renderH = renderW * aspect;
+    if (renderH > 500) {
+      renderH = 500;
+      renderW = renderH / aspect;
+    }
+
+    const caption = titleText || altText;
+    const result: Paragraph[] = [
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { before: 160, after: caption ? 60 : 160 },
+        children: [
+          new ImageRun({
+            data: imageBytes,
+            transformation: {
+              width: Math.round(renderW),
+              height: Math.round(renderH),
+            },
+            type: imgData.format === 'JPEG' ? 'jpg' : 'png',
+          }),
+        ],
+      }),
+    ];
+
+    if (caption && caption.trim().length > 0) {
+      result.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { before: 40, after: 160 },
+          children: [
+            new TextRun({
+              text: caption.trim(),
+              font: settings.fontFamily,
+              size: Math.max(14, (settings.fontSizePt - 1.5) * 2),
+              italics: true,
+              color: '64748B',
+            }),
+          ],
+        })
+      );
+    }
+
+    return result;
+  } catch (e) {
+    console.warn('Docx image generation error:', e);
+    return [];
+  }
+}
 
 /**
  * Ultra-fast word and character count calculation with zero string allocation
@@ -87,15 +204,34 @@ function parseInlineTokens(
   const runs: (TextRun | ExternalHyperlink)[] = [];
 
   for (const token of tokens) {
+    if (
+      token.type === 'code' ||
+      token.type === 'list' ||
+      token.type === 'table' ||
+      token.type === 'blockquote' ||
+      token.type === 'hr' ||
+      token.type === 'space'
+    ) {
+      continue;
+    }
+
     switch (token.type) {
       case 'text':
       case 'escape': {
         if (token.tokens && token.tokens.length > 0) {
           runs.push(...parseInlineTokens(token.tokens, settings, inheritedStyle));
         } else {
+          const rawText = token.text || token.raw || '';
+          if (/(\*\*|__|\*|_|`|\[|~~)/.test(rawText)) {
+            const inlines = marked.Lexer.lexInline(rawText);
+            if (inlines.length > 1 || (inlines.length === 1 && inlines[0].type !== 'text')) {
+              runs.push(...parseInlineTokens(inlines, settings, inheritedStyle));
+              break;
+            }
+          }
           runs.push(
             new TextRun({
-              text: token.text || token.raw || '',
+              text: rawText,
               font: inheritedStyle.code ? settings.codeFontFamily : settings.fontFamily,
               size: settings.fontSizePt * 2,
               color: inheritedStyle.color || settings.bodyTextColor,
@@ -205,7 +341,8 @@ export async function convertMarkdownToDocx(
   markdownText: string,
   settings: DocxThemeSettings = DEFAULT_THEME_SETTINGS
 ): Promise<Blob> {
-  const tokens = marked.lexer(markdownText);
+  const normalizedMarkdown = normalizeMermaidInMarkdown(markdownText);
+  const tokens = marked.lexer(normalizedMarkdown);
   const childrenElements: (Paragraph | Table)[] = [];
 
   const lineSpacingTwips = getLineSpacingTwips(settings.lineSpacing);
@@ -356,7 +493,58 @@ export async function convertMarkdownToDocx(
         break;
       }
 
+      case 'image': {
+        const imgToken = token as any;
+        const imgParagraphs = await createDocxImageParagraphs(imgToken.href, imgToken.text, imgToken.title, settings);
+        if (imgParagraphs && imgParagraphs.length > 0) {
+          childrenElements.push(...imgParagraphs);
+        }
+        break;
+      }
+
+      case 'html': {
+        const imgInfo = extractImageInfoFromHtml(token.text);
+        if (imgInfo) {
+          const imgParagraphs = await createDocxImageParagraphs(imgInfo.src, imgInfo.alt, imgInfo.title, settings);
+          if (imgParagraphs && imgParagraphs.length > 0) {
+            childrenElements.push(...imgParagraphs);
+            break;
+          }
+        }
+        if (token.raw) {
+          childrenElements.push(
+            new Paragraph({
+              spacing: { before: 80, after: 120, line: lineSpacingTwips },
+              children: [
+                new TextRun({
+                  text: token.raw.trim(),
+                  font: settings.fontFamily,
+                  size: settings.fontSizePt * 2,
+                  color: settings.bodyTextColor,
+                }),
+              ],
+            })
+          );
+        }
+        break;
+      }
+
       case 'paragraph': {
+        if (isMermaidCode(token.text || '')) {
+          const mermaidPara = await createDocxMermaidParagraph(token.text || '');
+          if (mermaidPara) {
+            childrenElements.push(mermaidPara);
+            break;
+          }
+        }
+        const imgInfo = extractImageInfoFromToken(token);
+        if (imgInfo) {
+          const imgParagraphs = await createDocxImageParagraphs(imgInfo.src, imgInfo.alt, imgInfo.title, settings);
+          if (imgParagraphs && imgParagraphs.length > 0) {
+            childrenElements.push(...imgParagraphs);
+            break;
+          }
+        }
         const inlineRuns = parseInlineTokens(token.tokens, settings);
         childrenElements.push(
           new Paragraph({
@@ -368,16 +556,74 @@ export async function convertMarkdownToDocx(
       }
 
       case 'blockquote': {
-        const quoteText = token.text || '';
-        const lines = quoteText.split('\n').filter(Boolean);
+        const quoteText = token.text || token.raw || '';
+        const alertMatch = quoteText.match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*([^\n\r]*))?/i);
+        const isAlert = !!alertMatch;
+        const alertType = isAlert ? alertMatch[1].toLowerCase() : '';
+        let alertTitleCandidate = isAlert && alertMatch[2] ? alertMatch[2].trim() : '';
+
+        const alertThemes: Record<string, { label: string; borderColor: string; bgColor: string; titleColor: string }> = {
+          note: { label: 'Note', borderColor: '2563EB', bgColor: 'EFF6FF', titleColor: '1D4ED8' },
+          tip: { label: 'Tip', borderColor: '059669', bgColor: 'ECFDF5', titleColor: '047857' },
+          important: { label: 'Important', borderColor: '7C3AED', bgColor: 'F5F3FF', titleColor: '6D28D9' },
+          warning: { label: 'Warning', borderColor: 'D97706', bgColor: 'FFFBEB', titleColor: 'B45309' },
+          caution: { label: 'Caution', borderColor: 'DC2626', bgColor: 'FEF2F2', titleColor: 'B91C1C' },
+        };
+
+        const theme = isAlert && alertThemes[alertType]
+          ? alertThemes[alertType]
+          : { label: '', borderColor: settings.headingColor || '2563EB', bgColor: 'F8FAFC', titleColor: settings.headingColor || '2563EB' };
+
+        let cleanQuote = quoteText;
+        if (isAlert) {
+          cleanQuote = cleanQuote.replace(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*[^\n\r]*)?[\r\n]*/i, '');
+          const strongMatch = cleanQuote.match(/^\s*\*\*([^*]+)\*\*[\r\n]*/);
+          if (strongMatch && !alertTitleCandidate) {
+            alertTitleCandidate = strongMatch[1].trim();
+            cleanQuote = cleanQuote.substring(strongMatch[0].length);
+          }
+        }
+
+        const alertFinalTitle = isAlert
+          ? alertTitleCandidate ? `${theme.label}: ${alertTitleCandidate}` : theme.label
+          : '';
+
+        const lines = cleanQuote.split('\n').filter((l: string) => l.trim().length > 0);
+
+        // Header paragraph for callout
+        if (isAlert && alertFinalTitle) {
+          childrenElements.push(
+            new Paragraph({
+              indent: { left: convertInchesToTwip(0.35) },
+              spacing: { before: 140, after: 40 },
+              border: {
+                left: {
+                  color: theme.borderColor,
+                  space: 12,
+                  style: BorderStyle.SINGLE,
+                  size: 24,
+                },
+              },
+              children: [
+                new TextRun({
+                  text: alertFinalTitle,
+                  font: settings.fontFamily,
+                  size: (settings.fontSizePt || 10) * 2,
+                  bold: true,
+                  color: theme.titleColor,
+                }),
+              ],
+            })
+          );
+        }
 
         lines.forEach((line: string, index: number) => {
           const blockquoteTokens = marked.lexer(line);
           let inlineRuns: (TextRun | ExternalHyperlink)[] = [];
           if (blockquoteTokens[0] && (blockquoteTokens[0] as any).tokens) {
             inlineRuns = parseInlineTokens((blockquoteTokens[0] as any).tokens, settings, {
-              italics: true,
-              color: '4B5563',
+              italics: !isAlert,
+              color: isAlert ? '1E293B' : '4B5563',
             });
           } else {
             inlineRuns = [
@@ -385,19 +631,22 @@ export async function convertMarkdownToDocx(
                 text: line,
                 font: settings.fontFamily,
                 size: settings.fontSizePt * 2,
-                italics: true,
-                color: '4B5563',
+                italics: !isAlert,
+                color: isAlert ? '1E293B' : '4B5563',
               }),
             ];
           }
 
           childrenElements.push(
             new Paragraph({
-              indent: { left: convertInchesToTwip(0.4) },
-              spacing: { before: index === 0 ? 140 : 40, after: index === lines.length - 1 ? 140 : 40 },
+              indent: { left: convertInchesToTwip(0.35) },
+              spacing: {
+                before: !isAlert && index === 0 ? 140 : 40,
+                after: index === lines.length - 1 ? 140 : 40,
+              },
               border: {
                 left: {
-                  color: settings.headingColor,
+                  color: theme.borderColor,
                   space: 12,
                   style: BorderStyle.SINGLE,
                   size: 24,
@@ -412,17 +661,40 @@ export async function convertMarkdownToDocx(
 
       case 'code': {
         const codeText = token.text || '';
-        const codeLines = codeText.split('\n');
+        const isMermaid = (token.lang && /mermaid/i.test(token.lang)) || isMermaidCode(codeText);
 
-        const codeParagraphs = codeLines.map((line: string) => {
+        if (isMermaid) {
+          const mermaidPara = await createDocxMermaidParagraph(codeText);
+          if (mermaidPara) {
+            childrenElements.push(mermaidPara);
+            break;
+          }
+        }
+
+        const codeLines = codeText.split('\n');
+        const cleanedDocxLines = codeLines.map((l: string) => l.replace(/\t/g, '    '));
+
+        let maxDocxLineLen = 0;
+        for (const l of cleanedDocxLines) {
+          if (l.length > maxDocxLineLen) maxDocxLineLen = l.length;
+        }
+
+        // Auto-scale font size for wide ASCII diagrams in Word
+        let docxCodeFontSize = (settings.fontSizePt - 1.5) * 2;
+        if (maxDocxLineLen > 70) {
+          const ratio = 70 / maxDocxLineLen;
+          docxCodeFontSize = Math.max(13, Math.round(docxCodeFontSize * ratio));
+        }
+
+        const codeParagraphs = cleanedDocxLines.map((line: string) => {
           return new Paragraph({
-            spacing: { before: 20, after: 20, line: 240 },
-            indent: { left: convertInchesToTwip(0.2) },
+            spacing: { before: 15, after: 15, line: 220 },
+            indent: { left: convertInchesToTwip(0.12) },
             children: [
               new TextRun({
                 text: line || ' ',
-                font: settings.codeFontFamily,
-                size: (settings.fontSizePt - 1.5) * 2,
+                font: settings.codeFontFamily || 'Consolas',
+                size: docxCodeFontSize,
                 color: '1E293B',
               }),
             ],
@@ -433,6 +705,7 @@ export async function convertMarkdownToDocx(
           width: { size: 100, type: WidthType.PERCENTAGE },
           rows: [
             new TableRow({
+              cantSplit: false,
               children: [
                 new TableCell({
                   shading: { fill: settings.codeBlockBackground, type: ShadingType.CLEAR },
@@ -467,25 +740,30 @@ export async function convertMarkdownToDocx(
         const items = token.items || [];
         const isOrdered = token.ordered;
 
-        items.forEach((item: any, idx: number) => {
-          let itemInlineRuns: (TextRun | ExternalHyperlink)[] = [];
-          
-          if (item.tokens && item.tokens.length > 0) {
-            const firstPara = item.tokens.find((t: any) => t.type === 'text' || t.type === 'paragraph');
-            if (firstPara && firstPara.tokens) {
-              itemInlineRuns = parseInlineTokens(firstPara.tokens, settings);
-            } else {
-              itemInlineRuns = parseInlineTokens(item.tokens, settings);
-            }
-          } else {
-            itemInlineRuns = [
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
+          const itemTokens =
+            item.tokens && item.tokens.length > 0
+              ? item.tokens
+              : [{ type: 'text', text: item.text }];
+
+          const firstToken = itemTokens[0];
+          const subsequentTokens = itemTokens.slice(1);
+
+          let firstInlineRuns: (TextRun | ExternalHyperlink)[] = [];
+          if (firstToken.type === 'code') {
+            firstInlineRuns = [
               new TextRun({
-                text: item.text,
-                font: settings.fontFamily,
-                size: settings.fontSizePt * 2,
-                color: settings.bodyTextColor,
+                text: firstToken.text || '',
+                font: settings.codeFontFamily,
+                size: (settings.fontSizePt - 1) * 2,
+                color: '1E293B',
               }),
             ];
+          } else if (firstToken.tokens && firstToken.tokens.length > 0) {
+            firstInlineRuns = parseInlineTokens(firstToken.tokens, settings);
+          } else {
+            firstInlineRuns = parseInlineTokens(marked.Lexer.lexInline(firstToken.text || ''), settings);
           }
 
           const prefixRuns: TextRun[] = [];
@@ -523,10 +801,81 @@ export async function convertMarkdownToDocx(
             new Paragraph({
               indent: { left: convertInchesToTwip(0.3) },
               spacing: { before: 40, after: 60, line: lineSpacingTwips },
-              children: [...prefixRuns, ...itemInlineRuns],
+              children: [...prefixRuns, ...firstInlineRuns],
             })
           );
-        });
+
+          // Handle subsequent tokens (e.g. code blocks or Mermaid diagrams inside list items)
+          for (const sub of subsequentTokens) {
+            if (sub.type === 'code') {
+              const subCodeText = sub.text || '';
+              const isSubMermaid = (sub.lang && /mermaid/i.test(sub.lang)) || isMermaidCode(subCodeText);
+              if (isSubMermaid) {
+                const mermaidPara = await createDocxMermaidParagraph(subCodeText);
+                if (mermaidPara) {
+                  childrenElements.push(mermaidPara);
+                  continue;
+                }
+              }
+
+              const codeLines = subCodeText.split('\n');
+              const codeParagraphs = codeLines.map((line: string) => {
+                return new Paragraph({
+                  spacing: { before: 20, after: 20, line: 240 },
+                  indent: { left: convertInchesToTwip(0.15) },
+                  children: [
+                    new TextRun({
+                      text: line || ' ',
+                      font: settings.codeFontFamily,
+                      size: (settings.fontSizePt - 1.5) * 2,
+                      color: '1E293B',
+                    }),
+                  ],
+                });
+              });
+
+              const codeTable = new Table({
+                width: { size: 95, type: WidthType.PERCENTAGE },
+                rows: [
+                  new TableRow({
+                    children: [
+                      new TableCell({
+                        shading: { fill: settings.codeBlockBackground, type: ShadingType.CLEAR },
+                        margins: {
+                          top: convertInchesToTwip(0.1),
+                          bottom: convertInchesToTwip(0.1),
+                          left: convertInchesToTwip(0.15),
+                          right: convertInchesToTwip(0.15),
+                        },
+                        borders: {
+                          top: { style: BorderStyle.SINGLE, size: 4, color: 'E2E8F0' },
+                          bottom: { style: BorderStyle.SINGLE, size: 4, color: 'E2E8F0' },
+                          left: { style: BorderStyle.SINGLE, size: 12, color: settings.heading2Color },
+                          right: { style: BorderStyle.SINGLE, size: 4, color: 'E2E8F0' },
+                        },
+                        children: codeParagraphs,
+                      }),
+                    ],
+                  }),
+                ],
+              });
+
+              childrenElements.push(codeTable);
+              childrenElements.push(
+                new Paragraph({ spacing: { before: 40, after: 60 }, children: [] })
+              );
+            } else if (sub.type === 'paragraph' || sub.type === 'text') {
+              const subRuns = parseInlineTokens(sub.tokens || marked.Lexer.lexInline(sub.text || ''), settings);
+              childrenElements.push(
+                new Paragraph({
+                  indent: { left: convertInchesToTwip(0.4) },
+                  spacing: { before: 30, after: 40, line: lineSpacingTwips },
+                  children: subRuns,
+                })
+              );
+            }
+          }
+        }
 
         childrenElements.push(new Paragraph({ spacing: { after: 100 }, children: [] }));
         break;

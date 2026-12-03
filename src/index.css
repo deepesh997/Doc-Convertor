@@ -22,3 +22,31 @@
   font-weight: 600;
   padding: 0;
 }
+
+/* Crisp styling for preformatted code blocks & ASCII diagrams in live preview */
+.prose pre {
+  background-color: #f8fafc !important;
+  border: 1px solid #e2e8f0 !important;
+  border-left: 3.5px solid #2563eb !important;
+  border-radius: 6px !important;
+  padding: 12px 16px !important;
+  overflow-x: auto !important;
+  white-space: pre !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+  font-size: 0.8125rem !important;
+  line-height: 1.45 !important;
+  color: #0f172a !important;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+}
+
+.prose pre code {
+  background-color: transparent !important;
+  color: inherit !important;
+  font-family: inherit !important;
+  font-size: inherit !important;
+  padding: 0 !important;
+  border: none !important;
+  white-space: pre !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+}

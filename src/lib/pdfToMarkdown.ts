@@ -1,4 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import { isPageArtifactLine, normalizeMermaidInMarkdown } from './mermaidRenderer';
 
 // Configure PDF.js worker using unpkg / cdnjs or local asset fallback
 if (typeof window !== 'undefined') {
@@ -112,6 +113,9 @@ export async function convertPdfToMarkdown(arrayBuffer: ArrayBuffer): Promise<st
       let lineText = line.text.trim();
       if (!lineText) continue;
 
+      // Skip running headers, footers, and page numbers
+      if (isPageArtifactLine(lineText)) continue;
+
       // Detect Headings based on font size comparison with body font
       const ratio = line.fontSize / (bodyFontSize || 10);
 
@@ -143,8 +147,8 @@ export async function convertPdfToMarkdown(arrayBuffer: ArrayBuffer): Promise<st
     return '# Converted PDF Document\n\n*(No text content extracted from PDF)*';
   }
 
-  // Join pages and format nicely
-  let result = pageMarkdownList.join('\n\n---\n\n');
+  // Join pages seamlessly without artificial dividers breaking multi-page diagrams/code blocks
+  let result = pageMarkdownList.join('\n\n');
 
   // Clean up duplicate spaces and extra blank lines
   result = result
@@ -152,5 +156,5 @@ export async function convertPdfToMarkdown(arrayBuffer: ArrayBuffer): Promise<st
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return result;
+  return normalizeMermaidInMarkdown(result);
 }

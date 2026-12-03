@@ -24,7 +24,9 @@ export const SAMPLE_MARKDOWN_FILES: SampleMarkdown[] = [
 
 This document outlines the strategic initiative to modernize infrastructure by migrating legacy web services to serverless cloud runtimes integrated with Gemini AI models.
 
-> "Modernizing core infrastructure reduces operational overhead by 42% while enabling real-time generative capabilities across customer touchpoints."
+> [!NOTE]
+> **Summary Takeaways**
+> Modernizing core infrastructure reduces operational overhead by 42% while enabling real-time generative capabilities across customer touchpoints.
 
 ---
 
@@ -312,6 +314,138 @@ Converts raw Markdown text or uploaded binary files into target formats.
   "expiresInSeconds": 3600
 }
 \`\`\`
+`,
+  },
+  {
+    name: 'SAP Joule Master Architecture & Curriculum',
+    filename: 'sap_joule_master_architecture.md',
+    category: 'Architecture & Curriculum',
+    sourceType: 'markdown',
+    content: `# SAP Joule Master Architecture & Curriculum Specification
+
+**Course Track:** Enterprise Generative AI & Digital Assistant Engineering  
+**Curriculum ID:** SAP-JOULE-ARCH-2026  
+**Status:** Approved Master Curriculum  
+
+---
+
+## 1. Master Curriculum Architecture Overview
+
+SAP Joule functions as the generative AI copilot integrated across the SAP enterprise product portfolio, orchestrating semantic reasoning, context grounding, and business action execution.
+
+### High-Level System Architecture Diagram
+
+\`\`\`
++---------------------------------------------------------------------------------------------------+
+|                                   SAP JOULE MASTER ARCHITECTURE                                   |
++---------------------------------------------------------------------------------------------------+
+| [ MODULE 1: FOUNDATION ]                                                                          |
+|   + Core Architecture & SAP BTP AI Core Foundations                                               |
+|   + Large Language Model Orchestration & Context Grounding                                        |
+|                                                                                                   |
+|                                    |                                                              |
+|                                    v                                                              |
+|                                                                                                   |
+| [ MODULE 2: PRODUCT INTEGRATION ]                                                                 |
+|   + SAP S/4HANA Cloud Copilot Integration                                                         |
+|   + SAP SuccessFactors HCM Conversational Workflows                                               |
+|   + SAP Ariba & Concur Intelligent Procurement Automation                                         |
+|                                                                                                   |
+|                                    |                                                              |
+|                                    v                                                              |
+|                                                                                                   |
+| [ MODULE 3: ENTERPRISE USE CASES ]                                                                |
+|   + Financial Operations & Predictive Cash-Flow Intelligence                                       |
+|   + Supply Chain Exception Handling & Anomaly Detection                                           |
+|   + Automated Workforce Planning & Skill Matrix Analytics                                         |
+|                                                                                                   |
+|                                    |                                                              |
+|                                    v                                                              |
+|                                                                                                   |
+| [ MODULE 4: BUILDING CUSTOM AGENTS ]                                                              |
+|   + SAP Build Code & Joule Developer Studio                                                       |
+|   + Custom Business Object Actions & REST/OData Skills                                             |
+|                                                                                                   |
+|                                    |                                                              |
+|                                    v                                                              |
+|                                                                                                   |
+| [ MODULE 5: ENTERPRISE GOVERNANCE & SECURITY ]                                                    |
+|   + Zero-Trust Data Isolation & Differential Privacy                                              |
+|   + Enterprise Guardrails, Prompt Shielding & Audit Logging                                       |
++---------------------------------------------------------------------------------------------------+
+\`\`\`
+
+### System Interaction Flowchart
+
+\`\`\`mermaid
+graph TD
+  User([Enterprise User: S/4HANA / SuccessFactors]) --> JouleUI[Joule Conversational Interface]
+  JouleUI --> JouleRouter{Semantic Intent Router}
+
+  JouleRouter -->|Core Business Queries| BTPCore[SAP BTP AI Core Engine]
+  JouleRouter -->|Line of Business Ops| LOB[S/4HANA / SuccessFactors / Ariba]
+  JouleRouter -->|Custom Extensions| CustomAgent[Custom SAP Build Agents]
+
+  BTPCore --> VectorStore[(SAP HANA Cloud Vector DB)]
+  LOB --> OData[OData / Business Object API]
+  CustomAgent --> BTPDest[BTP Destination Service]
+
+  VectorStore --> JouleContext[Context Grounding Engine]
+  OData --> JouleContext
+  BTPDest --> JouleContext
+
+  JouleContext --> Synth[Response Synthesis & Guardrails]
+  Synth --> JouleUI
+\`\`\`
+
+### Autonomous Agent Build Sequence Diagram
+
+\`\`\`mermaid
+sequenceDiagram
+    autonumber
+    actor Arch as Enterprise Architect
+    participant StudioAgent as Joule Studio Web Agent
+    participant IBD as IBD Compiler
+    participant Runtime as SAP BTP / AI Core
+    Arch->>StudioAgent: Submits Business Goal: "Create an agent to classify customer feedback sentiment"
+    Note over StudioAgent: Phase 1: Clarifying Dialogue
+    StudioAgent->>Arch: Asks targeted questions: Baseline? Latency target? Accuracy goal?
+    Arch-->>StudioAgent: "Baseline 3 mins manual; Target <= 1s, >= 90% accuracy"
+    Note over StudioAgent: Phase 2: Intent Generation
+    StudioAgent->>IBD: Compiles intent.md
+    Note over StudioAgent: Phase 3: Requirements Generation
+    StudioAgent->>IBD: Compiles prd.md (Product Requirements Document)
+    Note over StudioAgent: Phase 4: Technical Specification
+    StudioAgent->>IBD: Compiles specification.md (Architecture & MCP schemas)
+    Arch->>StudioAgent: "execute specification/specification.md"
+    Note over IBD: Phase 5: Autonomous Solution Build
+    IBD->>Runtime: Generates Agent Code, MCP Server Configs & Automated Unit Tests
+    Runtime-->>Arch: Solution Artifacts Created & Ready for Testing
+\`\`\`
+
+---
+
+## 2. Curriculum Module Breakdown
+
+| Module | Module Title | Primary Competencies | Hands-On Practical Labs | Duration |
+| :--- | :--- | :--- | :--- | :--- |
+| **Module 1** | **Foundations & AI Core** | BTP Architecture, LLM Grounding, Runtime Core | Setup & Cloud Identity Configuration | 8 Hours |
+| **Module 2** | **Product Integrations** | S/4HANA, SuccessFactors, Ariba deep integrations | Line-of-Business scenario configuration | 10 Hours |
+| **Module 3** | **Enterprise Use Cases** | Finance, HR, Supply Chain intelligent automation | End-to-end multi-app workflow testing | 8 Hours |
+| **Module 4** | **Building Custom Agents** | SAP Build Code, CAP / RAP Joule extensions | Developing custom Joule action skills | 12 Hours |
+| **Module 5** | **Enterprise Governance** | Zero trust, audit trails, prompt safety policies | Enterprise security posture audit | 6 Hours |
+
+---
+
+## 3. Architecture Best Practices & Implementation Takeaways
+
+> [!NOTE]
+> **Summary Takeaways**
+> Joule serves as the single conversational entry point across the SAP ecosystem, ensuring enterprise context grounding without exposing sensitive multi-tenant data.
+
+1. **Context Grounding:** Use SAP HANA Cloud Vector Engine for enterprise retrieval-augmented generation (RAG).
+2. **Action Extensibility:** Build custom actions via SAP Build Code to safely expose REST/OData endpoints.
+3. **Enterprise Security:** Enforce SAP Cloud Identity Services OAuth 2.0 and differential privacy guardrails.
 `,
   },
 ];

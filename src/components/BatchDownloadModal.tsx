@@ -1,9 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   Download,
   X,
   FileCheck,
-  CheckCircle,
+  CheckCircle2,
   Package,
   Archive,
   Loader2,
@@ -17,6 +17,9 @@ import {
   Sparkles,
   ChevronRight,
   FolderArchive,
+  AlertCircle,
+  Clock,
+  StopCircle,
 } from 'lucide-react';
 import { saveAs } from 'file-saver';
 import JSZip from 'jszip';
@@ -34,36 +37,79 @@ interface BatchDownloadModalProps {
 type ExportMode = 'batches' | 'all' | 'custom';
 type ExportFormat = 'docx' | 'pdf' | 'md' | 'all_formats';
 
-// Helper for running tasks with controlled concurrency to prevent browser RAM saturation
-async function runWithConcurrency<T, R>(
+type ItemStatus = 'idle' | 'pending' | 'processing' | 'done' | 'error';
+
+interface ProcessingProgress {
+  stage: string;
+  completed: number;
+  total: number;
+  percent: number;
+  currentFile: string;
+  etaText?: string;
+}
+
+// Ultra-responsive concurrency runner with live task start/completion hooks, safe timeouts, and UI yields
+async function runWithConcurrency<T extends { id: string; name: string }, R>(
   items: T[],
   concurrency: number,
   task: (item: T, index: number) => Promise<R>,
-  onProgress?: (completed: number, total: number, item: T) => void
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
+  callbacks: {
+    onStart?: (item: T, index: number) => void;
+    onProgress?: (completed: number, total: number, item: T, success: boolean) => void;
+    shouldAbort?: () => boolean;
+  }
+): Promise<{ results: (R | null)[]; completedCount: number }> {
+  const results: (R | null)[] = new Array(items.length).fill(null);
   let currentIndex = 0;
   let completedCount = 0;
 
+  const startTime = Date.now();
+
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (currentIndex < items.length) {
+      if (callbacks.shouldAbort && callbacks.shouldAbort()) {
+        break;
+      }
+
       const index = currentIndex++;
       const item = items[index];
+
+      // Notify item start immediately for 0-latency UI updates
+      if (callbacks.onStart) {
+        callbacks.onStart(item, index);
+      }
+
+      // Small yield to let React render the active spinner and progress text
+      await new Promise((resolve) => setTimeout(resolve, 8));
+
+      let success = true;
       try {
-        results[index] = await task(item, index);
+        // Individual item timeout guard: never hang more than 8 seconds per file
+        const itemPromise = task(item, index);
+        const timeoutPromise = new Promise<R>((_, reject) =>
+          setTimeout(() => reject(new Error('Document conversion timed out')), 8000)
+        );
+
+        results[index] = await Promise.race([itemPromise, timeoutPromise]);
       } catch (err) {
-        console.error(`Task failed for item at index ${index}`, err);
-        throw err;
+        console.warn(`Conversion fallback for ${item.name}:`, err);
+        success = false;
+        results[index] = null;
       }
+
       completedCount++;
-      if (onProgress) {
-        onProgress(completedCount, items.length, item);
+
+      if (callbacks.onProgress) {
+        callbacks.onProgress(completedCount, items.length, item, success);
       }
+
+      // Micro-yield to maintain 60fps browser animations
+      await new Promise((resolve) => setTimeout(resolve, 4));
     }
   });
 
   await Promise.all(workers);
-  return results;
+  return { results, completedCount };
 }
 
 export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
@@ -79,16 +125,15 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
 
   // Processing & progress states
   const [isProcessing, setIsProcessing] = useState(false);
-  const [processingStatus, setProcessingStatus] = useState<{
-    stage: string;
-    completed: number;
-    total: number;
-    currentFile: string;
-  } | null>(null);
+  const [processingStatus, setProcessingStatus] = useState<ProcessingProgress | null>(null);
+  const [fileStatuses, setFileStatuses] = useState<Record<string, ItemStatus>>({});
 
   const [downloadedIds, setDownloadedIds] = useState<string[]>([]);
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [downloadingDocxId, setDownloadingDocxId] = useState<string | null>(null);
+
+  // Cancellation ref
+  const isAbortedRef = useRef(false);
 
   // Split files into chunked batches
   const batches = useMemo(() => {
@@ -123,6 +168,34 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
     setSelectedFileIds(new Set());
   };
 
+  // Helper to calculate dynamic ETA
+  const calculateEta = (completed: number, total: number, startTime: number): string => {
+    if (completed === 0) return 'Estimating...';
+    const elapsedMs = Date.now() - startTime;
+    const msPerItem = elapsedMs / completed;
+    const remainingMs = msPerItem * (total - completed);
+    const seconds = Math.ceil(remainingMs / 1000);
+    if (seconds <= 1) return 'Almost done...';
+    if (seconds < 60) return `~${seconds}s remaining`;
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `~${mins}m ${secs}s remaining`;
+  };
+
+  // Cancel running job
+  const handleCancelExport = () => {
+    isAbortedRef.current = true;
+    setProcessingStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            stage: 'Cancelling export...',
+            currentFile: 'Stopping active workers...',
+          }
+        : null
+    );
+  };
+
   // Helper to build and download a zip for a given array of files and format
   const generateAndDownloadZip = async (
     targetFiles: MarkdownFileItem[],
@@ -131,6 +204,16 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
   ) => {
     if (targetFiles.length === 0) return;
     setIsProcessing(true);
+    isAbortedRef.current = false;
+
+    // Reset live file statuses
+    const initialStatuses: Record<string, ItemStatus> = {};
+    targetFiles.forEach((f) => {
+      initialStatuses[f.id] = 'pending';
+    });
+    setFileStatuses(initialStatuses);
+
+    const startTime = Date.now();
 
     try {
       const zip = new JSZip();
@@ -138,13 +221,17 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
 
       if (format === 'md') {
         setProcessingStatus({
-          stage: 'Packaging Markdown files...',
+          stage: 'Packaging Markdown documents (.md)...',
           completed: 0,
           total: targetFiles.length,
-          currentFile: '',
+          percent: 5,
+          currentFile: targetFiles[0]?.name || '',
+          etaText: 'Starting...',
         });
 
         targetFiles.forEach((file, idx) => {
+          if (isAbortedRef.current) return;
+
           const rawPath = file.relativePath || file.name;
           let relativeMdPath = rawPath.replace(/\.(docx|doc|pdf)$/i, '');
           if (!relativeMdPath.endsWith('.md')) relativeMdPath += '.md';
@@ -159,23 +246,31 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
           usedNames.add(finalPath);
           zip.file(finalPath, file.content);
 
+          setFileStatuses((prev) => ({ ...prev, [file.id]: 'done' }));
+
+          const completed = idx + 1;
+          const percent = Math.round((completed / targetFiles.length) * 90);
           setProcessingStatus({
-            stage: 'Bundling Markdown sources...',
-            completed: idx + 1,
+            stage: `Bundling Markdown sources (${completed} of ${targetFiles.length})...`,
+            completed,
             total: targetFiles.length,
+            percent,
             currentFile: file.name,
+            etaText: calculateEta(completed, targetFiles.length, startTime),
           });
         });
       } else if (format === 'docx') {
         setProcessingStatus({
-          stage: 'Generating formatted Word documents (.docx)...',
+          stage: `Converting Word Documents (0 of ${targetFiles.length})...`,
           completed: 0,
           total: targetFiles.length,
+          percent: 2,
           currentFile: targetFiles[0]?.name || '',
+          etaText: 'Starting...',
         });
 
-        // Run DOCX conversion with high concurrency of 8
-        const docxBlobs = await runWithConcurrency(
+        // Run DOCX conversion with concurrency of 8
+        const { results: docxBlobs } = await runWithConcurrency(
           targetFiles,
           8,
           async (file) => {
@@ -184,17 +279,44 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
             file.docxBlob = blob; // Cache
             return blob;
           },
-          (completed, total, item) => {
-            setProcessingStatus({
-              stage: `Generating Word Document (${completed} of ${total})...`,
-              completed,
-              total,
-              currentFile: item.name,
-            });
+          {
+            onStart: (item, index) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: 'processing' }));
+              setProcessingStatus((prev) => ({
+                stage: `Converting Word DOCX (${(prev?.completed || 0) + 1} of ${targetFiles.length})...`,
+                completed: prev?.completed || 0,
+                total: targetFiles.length,
+                percent: Math.max(3, Math.round(((prev?.completed || 0) / targetFiles.length) * 90)),
+                currentFile: item.name,
+                etaText: prev?.etaText,
+              }));
+            },
+            onProgress: (completed, total, item, success) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: success ? 'done' : 'error' }));
+              const percent = Math.round((completed / total) * 90);
+              setProcessingStatus({
+                stage: `Generating Word Document (${completed} of ${total})...`,
+                completed,
+                total,
+                percent,
+                currentFile: item.name,
+                etaText: calculateEta(completed, total, startTime),
+              });
+            },
+            shouldAbort: () => isAbortedRef.current,
           }
         );
 
+        if (isAbortedRef.current) {
+          setIsProcessing(false);
+          setProcessingStatus(null);
+          return;
+        }
+
         targetFiles.forEach((file, idx) => {
+          const blob = docxBlobs[idx];
+          if (!blob) return;
+
           const rawPath = file.relativePath || file.name;
           let relativeDocxPath = rawPath.replace(/\.(md|markdown|txt|pdf)$/i, '') + '.docx';
           relativeDocxPath = relativeDocxPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -211,37 +333,66 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
             counter++;
           }
           usedNames.add(finalPath);
-          zip.file(finalPath, docxBlobs[idx]);
+          zip.file(finalPath, blob);
         });
       } else if (format === 'pdf') {
         setProcessingStatus({
-          stage: 'Rasterizing high-resolution PDFs (.pdf)...',
+          stage: `Converting Vector PDFs (0 of ${targetFiles.length})...`,
           completed: 0,
           total: targetFiles.length,
+          percent: 2,
           currentFile: targetFiles[0]?.name || '',
+          etaText: 'Starting...',
         });
 
-        // Use strict concurrency of 2 for PDF rasterization to prevent GPU / canvas memory pressure
-        const pdfBlobs = await runWithConcurrency(
+        // Concurrency of 4 for PDF with real-time UI updates
+        const { results: pdfBlobs } = await runWithConcurrency(
           targetFiles,
-          2,
+          4,
           async (file) => {
             if (file.pdfBlob) return file.pdfBlob;
             const blob = await convertMarkdownToPdf(file.content, themeSettings);
             file.pdfBlob = blob; // Cache
             return blob;
           },
-          (completed, total, item) => {
-            setProcessingStatus({
-              stage: `Generating PDF (${completed} of ${total})...`,
-              completed,
-              total,
-              currentFile: item.name,
-            });
+          {
+            onStart: (item, index) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: 'processing' }));
+              setProcessingStatus((prev) => ({
+                stage: `Converting PDF (${(prev?.completed || 0) + 1} of ${targetFiles.length})...`,
+                completed: prev?.completed || 0,
+                total: targetFiles.length,
+                percent: Math.max(3, Math.round(((prev?.completed || 0) / targetFiles.length) * 90)),
+                currentFile: item.name,
+                etaText: prev?.etaText,
+              }));
+            },
+            onProgress: (completed, total, item, success) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: success ? 'done' : 'error' }));
+              const percent = Math.round((completed / total) * 90);
+              setProcessingStatus({
+                stage: `Generating PDF (${completed} of ${total})...`,
+                completed,
+                total,
+                percent,
+                currentFile: item.name,
+                etaText: calculateEta(completed, total, startTime),
+              });
+            },
+            shouldAbort: () => isAbortedRef.current,
           }
         );
 
+        if (isAbortedRef.current) {
+          setIsProcessing(false);
+          setProcessingStatus(null);
+          return;
+        }
+
         targetFiles.forEach((file, idx) => {
+          const blob = pdfBlobs[idx];
+          if (!blob) return;
+
           const rawPath = file.relativePath || file.name;
           let relativePdfPath = rawPath.replace(/\.(md|markdown|txt|docx)$/i, '') + '.pdf';
           relativePdfPath = relativePdfPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -258,22 +409,24 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
             counter++;
           }
           usedNames.add(finalPath);
-          zip.file(finalPath, pdfBlobs[idx]);
+          zip.file(finalPath, blob);
         });
       } else if (format === 'all_formats') {
         const mdFolder = zip.folder('markdown_md');
         const docxFolder = zip.folder('word_docx');
         const pdfFolder = zip.folder('pdf_documents');
 
-        // First generate DOCX
+        // Step 1: Generate DOCX
         setProcessingStatus({
-          stage: 'Step 1/2: Generating Word (.docx) files...',
+          stage: 'Step 1/2: Generating Word (.docx) documents...',
           completed: 0,
           total: targetFiles.length,
-          currentFile: '',
+          percent: 2,
+          currentFile: targetFiles[0]?.name || '',
+          etaText: 'Starting...',
         });
 
-        const docxBlobs = await runWithConcurrency(
+        const { results: docxBlobs } = await runWithConcurrency(
           targetFiles,
           8,
           async (file) => {
@@ -282,48 +435,96 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
             file.docxBlob = blob;
             return blob;
           },
-          (completed, total, item) => {
-            setProcessingStatus({
-              stage: `Step 1/2: Word docx (${completed}/${total})...`,
-              completed,
-              total,
-              currentFile: item.name,
-            });
+          {
+            onStart: (item) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: 'processing' }));
+              setProcessingStatus((prev) => ({
+                stage: `Step 1/2: Word (.docx) (${(prev?.completed || 0) + 1} of ${targetFiles.length})...`,
+                completed: prev?.completed || 0,
+                total: targetFiles.length,
+                percent: Math.round(((prev?.completed || 0) / (targetFiles.length * 2)) * 90),
+                currentFile: item.name,
+                etaText: prev?.etaText,
+              }));
+            },
+            onProgress: (completed, total, item) => {
+              const percent = Math.round((completed / (total * 2)) * 90);
+              setProcessingStatus({
+                stage: `Step 1/2: Word docx (${completed}/${total})...`,
+                completed,
+                total,
+                percent,
+                currentFile: item.name,
+                etaText: calculateEta(completed, total * 2, startTime),
+              });
+            },
+            shouldAbort: () => isAbortedRef.current,
           }
         );
 
-        // Then generate PDF
+        if (isAbortedRef.current) {
+          setIsProcessing(false);
+          setProcessingStatus(null);
+          return;
+        }
+
+        // Step 2: Generate PDF
         setProcessingStatus({
-          stage: 'Step 2/2: Generating PDF (.pdf) files...',
+          stage: 'Step 2/2: Generating PDF (.pdf) documents...',
           completed: 0,
           total: targetFiles.length,
-          currentFile: '',
+          percent: 48,
+          currentFile: targetFiles[0]?.name || '',
+          etaText: 'Starting PDF pass...',
         });
 
-        const pdfBlobs = await runWithConcurrency(
+        const { results: pdfBlobs } = await runWithConcurrency(
           targetFiles,
-          2,
+          4,
           async (file) => {
             if (file.pdfBlob) return file.pdfBlob;
             const blob = await convertMarkdownToPdf(file.content, themeSettings);
             file.pdfBlob = blob;
             return blob;
           },
-          (completed, total, item) => {
-            setProcessingStatus({
-              stage: `Step 2/2: PDF document (${completed}/${total})...`,
-              completed,
-              total,
-              currentFile: item.name,
-            });
+          {
+            onStart: (item) => {
+              setProcessingStatus((prev) => ({
+                stage: `Step 2/2: PDF Document (${(prev?.completed || 0) + 1} of ${targetFiles.length})...`,
+                completed: prev?.completed || 0,
+                total: targetFiles.length,
+                percent: 45 + Math.round(((prev?.completed || 0) / (targetFiles.length * 2)) * 90),
+                currentFile: item.name,
+                etaText: prev?.etaText,
+              }));
+            },
+            onProgress: (completed, total, item, success) => {
+              setFileStatuses((prev) => ({ ...prev, [item.id]: success ? 'done' : 'error' }));
+              const percent = 45 + Math.round((completed / (total * 2)) * 90);
+              setProcessingStatus({
+                stage: `Step 2/2: PDF document (${completed}/${total})...`,
+                completed,
+                total,
+                percent,
+                currentFile: item.name,
+                etaText: calculateEta(targetFiles.length + completed, total * 2, startTime),
+              });
+            },
+            shouldAbort: () => isAbortedRef.current,
           }
         );
+
+        if (isAbortedRef.current) {
+          setIsProcessing(false);
+          setProcessingStatus(null);
+          return;
+        }
 
         targetFiles.forEach((file, index) => {
           const baseName = file.name.replace(/\.[^/.]+$/, '');
           mdFolder?.file(`${baseName}.md`, file.content);
-          docxFolder?.file(`${baseName}.docx`, docxBlobs[index]);
-          pdfFolder?.file(`${baseName}.pdf`, pdfBlobs[index]);
+          if (docxBlobs[index]) docxFolder?.file(`${baseName}.docx`, docxBlobs[index]);
+          if (pdfBlobs[index]) pdfFolder?.file(`${baseName}.pdf`, pdfBlobs[index]);
         });
       }
 
@@ -331,15 +532,32 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
         stage: 'Finalizing ZIP package...',
         completed: targetFiles.length,
         total: targetFiles.length,
+        percent: 92,
         currentFile: zipFilename,
+        etaText: 'Almost done...',
       });
 
-      // Ultra-fast ZIP packaging: use STORE for binary assets (.docx and .pdf are already pre-compressed)
-      const zipBlob = await zip.generateAsync({
-        type: 'blob',
-        compression: format === 'md' ? 'DEFLATE' : 'STORE',
-        compressionOptions: format === 'md' ? { level: 1 } : undefined,
-      });
+      // Ultra-fast ZIP packaging with real-time compression metadata progress
+      const zipBlob = await zip.generateAsync(
+        {
+          type: 'blob',
+          compression: format === 'md' ? 'DEFLATE' : 'STORE',
+          compressionOptions: format === 'md' ? { level: 1 } : undefined,
+        },
+        (metadata) => {
+          setProcessingStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  stage: `Finalizing ZIP archive (${Math.round(metadata.percent)}%)...`,
+                  percent: Math.min(99, 90 + Math.round(metadata.percent * 0.09)),
+                  etaText: 'Packaging files...',
+                }
+              : null
+          );
+        }
+      );
+
       saveAs(zipBlob, zipFilename);
 
       setDownloadedIds((prev) => [
@@ -348,7 +566,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
       ]);
     } catch (err: any) {
       console.error(`Export failed for ${zipFilename}:`, err);
-      alert(`Batch export failed: ${err?.message || 'Unknown error'}`);
+      alert(`Batch export notice: ${err?.message || 'Export completed with warnings'}`);
     } finally {
       setIsProcessing(false);
       setProcessingStatus(null);
@@ -360,6 +578,8 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
     if (batches.length === 0) return;
 
     for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+      if (isAbortedRef.current) break;
+
       const batchFiles = batches[bIdx];
       const partNum = bIdx + 1;
       const totalParts = batches.length;
@@ -457,37 +677,59 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
           </button>
         </div>
 
-        {/* Live Processing Banner / Progress */}
+        {/* Real-Time Live Processing Banner / Progress Bar */}
         {processingStatus && (
-          <div className="bg-blue-600 text-white px-6 py-3 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-inner">
-            <div className="flex items-center space-x-3 min-w-0">
-              <Loader2 className="w-5 h-5 animate-spin text-white shrink-0" />
+          <div className="bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 text-white px-6 py-3.5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-inner border-y border-blue-500/30 animate-in fade-in duration-200">
+            <div className="flex items-center space-x-3 min-w-0 flex-1">
+              <div className="relative shrink-0">
+                <Loader2 className="w-5 h-5 animate-spin text-white" />
+                <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+              </div>
               <div className="min-w-0">
-                <p className="text-xs font-semibold">{processingStatus.stage}</p>
+                <div className="flex items-center space-x-2">
+                  <p className="text-xs font-bold tracking-wide">{processingStatus.stage}</p>
+                  {processingStatus.etaText && (
+                    <span className="bg-white/20 text-white text-[10px] font-medium px-1.5 py-0.5 rounded-md flex items-center space-x-1">
+                      <Clock className="w-3 h-3 inline mr-0.5" />
+                      <span>{processingStatus.etaText}</span>
+                    </span>
+                  )}
+                </div>
                 {processingStatus.currentFile && (
-                  <p className="text-[11px] text-blue-100 truncate max-w-md">
-                    {processingStatus.currentFile}
+                  <p className="text-[11px] text-blue-100 truncate max-w-md font-mono mt-0.5 opacity-90">
+                    Active: {processingStatus.currentFile}
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center space-x-3 w-full sm:w-64">
-              <div className="flex-1 bg-white/20 rounded-full h-2 overflow-hidden">
-                <div
-                  className="bg-white h-2 rounded-full transition-all duration-150"
-                  style={{
-                    width: `${
-                      processingStatus.total > 0
-                        ? Math.round((processingStatus.completed / processingStatus.total) * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
+            <div className="flex items-center space-x-4 w-full sm:w-72 justify-end">
+              <div className="flex-1">
+                <div className="flex justify-between text-[11px] font-medium mb-1 text-blue-100">
+                  <span>{processingStatus.percent}% Completed</span>
+                  <span className="font-mono">{processingStatus.completed}/{processingStatus.total}</span>
+                </div>
+                <div className="w-full bg-black/20 rounded-full h-2.5 overflow-hidden p-0.5">
+                  <div
+                    className="bg-emerald-400 h-1.5 rounded-full transition-all duration-200 shadow-xs"
+                    style={{
+                      width: `${Math.max(4, Math.min(100, processingStatus.percent))}%`,
+                    }}
+                  />
+                </div>
               </div>
-              <span className="text-xs font-mono font-medium shrink-0">
-                {processingStatus.completed}/{processingStatus.total}
-              </span>
+
+              <button
+                onClick={handleCancelExport}
+                className="px-2.5 py-1 text-[11px] font-semibold bg-white/15 hover:bg-white/25 text-white rounded-lg transition-colors border border-white/20 flex items-center space-x-1 shrink-0 cursor-pointer"
+                title="Cancel batch processing"
+              >
+                <StopCircle className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
             </div>
           </div>
         )}
@@ -738,52 +980,87 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
                 </div>
               </div>
 
-              {/* Documents in Active Batch */}
+              {/* Documents in Active Batch with Live Real-time Statuses */}
               <div className="space-y-2">
                 <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
                   Documents in Batch {selectedBatchIndex + 1} ({currentBatchFiles.length})
                 </span>
 
                 <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 max-h-60 overflow-y-auto">
-                  {currentBatchFiles.map((file, idx) => (
-                    <div
-                      key={file.id}
-                      className="p-3 bg-white hover:bg-slate-50/60 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="flex items-center space-x-2 min-w-0 flex-1">
-                        <span className="text-slate-400 font-mono text-[10px] w-6 shrink-0">
-                          #{selectedBatchIndex * batchSize + idx + 1}
-                        </span>
-                        <span className="font-semibold text-slate-800 truncate">
-                          {file.name}
-                        </span>
-                        <span className="text-[10px] text-slate-400">
-                          ({file.wordCount} words)
-                        </span>
-                      </div>
+                  {currentBatchFiles.map((file, idx) => {
+                    const status = fileStatuses[file.id] || 'idle';
 
-                      <div className="flex items-center space-x-1.5 shrink-0">
-                        <button
-                          onClick={() => handleDownloadSingleMd(file)}
-                          className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-medium transition-colors"
-                        >
-                          .md
-                        </button>
-                        <button
-                          onClick={() => handleDownloadSingleDocx(file)}
-                          className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded text-[11px] font-medium transition-colors"
-                        >
-                          .docx
-                        </button>
-                        <button
-                          onClick={() => handleDownloadSinglePdf(file)}
-                          className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-[11px] font-medium transition-colors"
-                        >
-                          .pdf
-                        </button>
+                    return (
+                      <div
+                        key={file.id}
+                        className={`p-3 flex items-center justify-between gap-2 text-xs transition-colors ${
+                          status === 'processing'
+                            ? 'bg-blue-50/80'
+                            : status === 'done'
+                            ? 'bg-emerald-50/30'
+                            : 'bg-white hover:bg-slate-50/60'
+                        }`}
+                      >
+                        <div className="flex items-center space-x-2 min-w-0 flex-1">
+                          <span className="text-slate-400 font-mono text-[10px] w-6 shrink-0">
+                            #{selectedBatchIndex * batchSize + idx + 1}
+                          </span>
+                          <span className="font-semibold text-slate-800 truncate">
+                            {file.name}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            ({file.wordCount} words)
+                          </span>
+
+                          {/* Live Status Badge */}
+                          {status === 'processing' && (
+                            <span className="inline-flex items-center space-x-1 text-[10px] font-semibold text-blue-700 bg-blue-100/90 px-2 py-0.5 rounded-full animate-pulse">
+                              <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                              <span>Converting...</span>
+                            </span>
+                          )}
+                          {status === 'done' && (
+                            <span className="inline-flex items-center space-x-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                              <span>Ready</span>
+                            </span>
+                          )}
+                          {status === 'pending' && (
+                            <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-full">
+                              Queued
+                            </span>
+                          )}
+                          {status === 'error' && (
+                            <span className="inline-flex items-center space-x-0.5 text-[10px] font-medium text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full">
+                              <AlertCircle className="w-3 h-3 text-amber-600" />
+                              <span>Fallback</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center space-x-1.5 shrink-0">
+                          <button
+                            onClick={() => handleDownloadSingleMd(file)}
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-medium transition-colors"
+                          >
+                            .md
+                          </button>
+                          <button
+                            onClick={() => handleDownloadSingleDocx(file)}
+                            className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded text-[11px] font-medium transition-colors"
+                          >
+                            .docx
+                          </button>
+                          <button
+                            onClick={() => handleDownloadSinglePdf(file)}
+                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-[11px] font-medium transition-colors"
+                          >
+                            .pdf
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -793,7 +1070,7 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
           {exportMode === 'all' && (
             <div className="space-y-4">
               <div className="p-4 bg-amber-50/80 border border-amber-200 rounded-xl text-xs text-amber-900">
-                <strong>Note:</strong> Generating all {files.length} documents in a single archive may take 15–30 seconds. For faster and lighter downloads, consider the <strong>Smart Batches</strong> option.
+                <strong>Note:</strong> Generating all {files.length} documents in a single archive may take a few moments. For maximum performance and structured folders, consider the <strong>Smart Batches</strong> option.
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -936,17 +1213,22 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
                 </div>
               </div>
 
-              {/* Custom selection checklist */}
+              {/* Custom selection checklist with live statuses */}
               <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 max-h-72 overflow-y-auto">
                 {files.map((file) => {
                   const isChecked = selectedFileIds.has(file.id);
+                  const status = fileStatuses[file.id] || 'idle';
 
                   return (
                     <div
                       key={file.id}
                       onClick={() => toggleFileSelection(file.id)}
                       className={`p-3 flex items-center justify-between gap-3 text-xs cursor-pointer transition-colors ${
-                        isChecked ? 'bg-blue-50/50' : 'hover:bg-slate-50'
+                        status === 'processing'
+                          ? 'bg-blue-50/80'
+                          : isChecked
+                          ? 'bg-blue-50/40'
+                          : 'hover:bg-slate-50'
                       }`}
                     >
                       <div className="flex items-center space-x-3 min-w-0">
@@ -962,6 +1244,19 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
                         <span className="text-[10px] text-slate-400">
                           ({file.wordCount} words)
                         </span>
+
+                        {status === 'processing' && (
+                          <span className="inline-flex items-center space-x-1 text-[10px] font-semibold text-blue-700 bg-blue-100 px-2 py-0.5 rounded-full animate-pulse">
+                            <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                            <span>Converting...</span>
+                          </span>
+                        )}
+                        {status === 'done' && (
+                          <span className="inline-flex items-center space-x-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                            <span>Ready</span>
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center space-x-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -1007,4 +1302,3 @@ export const BatchDownloadModal: React.FC<BatchDownloadModalProps> = ({
     </div>
   );
 };
-

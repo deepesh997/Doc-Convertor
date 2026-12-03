@@ -15,7 +15,8 @@ import {
 } from 'lucide-react';
 import { marked } from 'marked';
 import { MarkdownFileItem, DocxThemeSettings } from '../types';
-import { processMermaidInHtml } from '../lib/mermaidRenderer';
+import { processMermaidInHtml, normalizeMermaidInMarkdown } from '../lib/mermaidRenderer';
+import { processAlertsInHtml } from '../lib/calloutRenderer';
 
 interface MarkdownEditorPreviewProps {
   file: MarkdownFileItem;
@@ -62,8 +63,10 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
     let isMounted = true;
     const updateHtml = async () => {
       try {
-        const raw = (await marked.parse(file.content)) as string;
-        const withMermaid = await processMermaidInHtml(raw);
+        const normalizedContent = normalizeMermaidInMarkdown(file.content);
+        const raw = (await marked.parse(normalizedContent)) as string;
+        const withAlerts = processAlertsInHtml(raw);
+        const withMermaid = await processMermaidInHtml(withAlerts);
         if (isMounted) {
           setRenderedHtml(withMermaid);
         }
