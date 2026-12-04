@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  FileText,
   Download,
   Eye,
   Code,
@@ -11,7 +10,6 @@ import {
   FileType,
   Loader2,
   FileCode,
-  Sliders,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { MarkdownFileItem, DocxThemeSettings } from '../types';
@@ -23,9 +21,8 @@ interface MarkdownEditorPreviewProps {
   themeSettings: DocxThemeSettings;
   onContentChange: (id: string, newContent: string) => void;
   onDownloadMarkdown: (file: MarkdownFileItem) => void;
-  onDownloadDocx: (file: MarkdownFileItem) => void;
+  onDownloadDocx: (file: MarkdownFileItem) => Promise<void> | void;
   onDownloadPdf: (file: MarkdownFileItem) => Promise<void> | void;
-  onOpenSettings: () => void;
 }
 
 export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
@@ -35,12 +32,23 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
   onDownloadMarkdown,
   onDownloadDocx,
   onDownloadPdf,
-  onOpenSettings,
 }) => {
   const [viewMode, setViewMode] = useState<'split' | 'preview' | 'editor'>('split');
   const [copied, setCopied] = useState(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [isGeneratingDocx, setIsGeneratingDocx] = useState(false);
   const [renderedHtml, setRenderedHtml] = useState<string>('');
+
+  const handleDocxClick = async () => {
+    setIsGeneratingDocx(true);
+    try {
+      await onDownloadDocx(file);
+    } catch (err) {
+      console.error('DOCX export failed:', err);
+    } finally {
+      setIsGeneratingDocx(false);
+    }
+  };
 
   const handlePdfClick = async () => {
     setIsGeneratingPdf(true);
@@ -181,15 +189,6 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
             </button>
           </div>
 
-          <button
-            onClick={onOpenSettings}
-            className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg shadow-2xs cursor-pointer"
-            title="Configure Typography, Margins, Header/Footer & Tayana Academy Brand"
-          >
-            <Sliders className="w-3.5 h-3.5 text-slate-600" />
-            <span className="hidden md:inline">Style Settings</span>
-          </button>
-
           {/* Download .md */}
           <button
             onClick={() => onDownloadMarkdown(file)}
@@ -202,12 +201,22 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
 
           {/* Download .docx */}
           <button
-            onClick={() => onDownloadDocx(file)}
-            className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-2xs transition-colors cursor-pointer"
+            onClick={handleDocxClick}
+            disabled={isGeneratingDocx}
+            className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors cursor-pointer"
             title="Download formatted Microsoft Word document (.docx)"
           >
-            <Download className="w-4 h-4" />
-            <span>.docx</span>
+            {isGeneratingDocx ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Exporting...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>.docx</span>
+              </>
+            )}
           </button>
 
           {/* Download .pdf */}
@@ -273,12 +282,12 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
         {/* Right: Word/PDF Document Sheet Visualizer */}
         {(viewMode === 'split' || viewMode === 'preview') && (
           <div
-            className={`flex flex-col h-full overflow-y-auto p-4 sm:p-8 bg-slate-200/60 ${
+            className={`flex flex-col h-full min-w-0 overflow-y-auto p-4 sm:p-8 bg-slate-200/60 ${
               viewMode === 'preview' ? 'col-span-2' : ''
             }`}
           >
             {/* Simulated Word / PDF Document Sheet */}
-            <div className="max-w-3xl mx-auto w-full bg-white shadow-md border border-slate-300 rounded-xs p-8 sm:p-12 space-y-6 text-slate-800 relative transition-all">
+            <div className="max-w-3xl mx-auto w-full min-w-0 overflow-hidden bg-white shadow-md border border-slate-300 rounded-xs p-8 sm:p-12 space-y-6 text-slate-800 relative transition-all">
               {/* Optional Header line */}
               {themeSettings.includeHeader && (
                 <div className="flex items-center justify-between text-[10px] border-b border-slate-200 pb-2 mb-6 font-sans">
@@ -331,7 +340,7 @@ export const MarkdownEditorPreview: React.FC<MarkdownEditorPreviewProps> = ({
 
               {/* Rendered HTML with custom styling matching theme settings */}
               <div
-                className="prose prose-slate max-w-none text-sm leading-relaxed prose-headings:font-semibold prose-a:text-blue-600 prose-img:rounded-lg prose-table:border prose-table:border-slate-200"
+                className="prose prose-slate max-w-none min-w-0 break-words text-sm leading-relaxed prose-headings:font-semibold prose-a:text-blue-600 prose-img:rounded-lg prose-table:border prose-table:border-slate-200"
                 style={{
                   fontFamily: themeSettings.fontFamily,
                   color: `#${themeSettings.bodyTextColor || '1F2937'}`,

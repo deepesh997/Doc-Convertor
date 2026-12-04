@@ -275,30 +275,15 @@ export default function App() {
     setActiveFileId(null);
   };
 
-  // Reconvert single file
-  const handleReconvertFile = async (id: string) => {
-    const target = files.find((f) => f.id === id);
-    if (!target) return;
-    const newBlob = await convertMarkdownToDocx(target.content, themeSettings);
-    setFiles((prev) =>
-      prev.map((f) => (f.id === id ? { ...f, docxBlob: newBlob } : f))
-    );
-  };
-
   const activeFile = files.find((f) => f.id === activeFileId);
-  const convertedCount = files.filter((f) => !!f.docxBlob).length;
 
   return (
     <div className="min-h-screen bg-slate-100/70 font-sans text-slate-900 flex flex-col selection:bg-blue-500 selection:text-white">
       {/* Navbar */}
       <Header
         totalFiles={files.length}
-        convertedCount={convertedCount}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onDownloadAll={() => setIsBatchModalOpen(true)}
-        onNewFile={() => setActiveFileId(null)}
-        onLoadSample={() => handleSelectSample(0)}
-        onFolderAdded={handleFilesAdded}
       />
 
       {/* Main Container */}
@@ -307,13 +292,6 @@ export default function App() {
         <Dropzone
           onFilesAdded={handleFilesAdded}
           onSelectSample={handleSelectSample}
-          onPasteText={(text) => {
-            const blob = new Blob([text], { type: 'text/markdown' });
-            const file = new File([blob], 'pasted_document.md', {
-              type: 'text/markdown',
-            });
-            handleFilesAdded([file]);
-          }}
         />
 
         {/* Bulk Upload Progress Overlay / Banner */}
@@ -354,12 +332,7 @@ export default function App() {
           files={files}
           activeFileId={activeFileId}
           onSelectFile={(id) => setActiveFileId(id)}
-          onDownloadMarkdown={handleDownloadMarkdown}
-          onDownloadDocx={handleDownloadDocx}
-          onDownloadPdf={handleDownloadPdf}
           onRemoveFile={handleRemoveFile}
-          onReconvertFile={handleReconvertFile}
-          onDownloadAll={() => setIsBatchModalOpen(true)}
           onClearAll={handleClearAllFiles}
         />
 
@@ -373,7 +346,6 @@ export default function App() {
               onDownloadMarkdown={handleDownloadMarkdown}
               onDownloadDocx={handleDownloadDocx}
               onDownloadPdf={handleDownloadPdf}
-              onOpenSettings={() => setIsSettingsOpen(true)}
             />
           </div>
         )}

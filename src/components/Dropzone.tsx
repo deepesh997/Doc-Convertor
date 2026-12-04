@@ -10,13 +10,13 @@ import {
   CheckCircle2,
   FileType,
   ArrowLeftRight,
+  AlertCircle,
 } from 'lucide-react';
 import { SAMPLE_MARKDOWN_FILES } from '../lib/sampleFiles';
 
 interface DropzoneProps {
   onFilesAdded: (files: File[]) => void;
   onSelectSample: (sampleIndex: number) => void;
-  onPasteText: (text: string) => void;
 }
 
 export const isSupportedDocument = (file: File) => {
@@ -105,13 +105,13 @@ const getFilesFromDataTransferItems = async (
 export const Dropzone: React.FC<DropzoneProps> = ({
   onFilesAdded,
   onSelectSample,
-  onPasteText,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pastedContent, setPastedContent] = useState('');
   const [pastedFilename, setPastedFilename] = useState('untitled.md');
   const [lastUploadedCount, setLastUploadedCount] = useState<number | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -144,10 +144,11 @@ export const Dropzone: React.FC<DropzoneProps> = ({
     const validFiles = droppedFiles.filter(isSupportedDocument);
 
     if (validFiles.length > 0) {
+      setUploadError(null);
       setLastUploadedCount(validFiles.length);
       onFilesAdded(validFiles);
     } else {
-      alert('No supported files (.docx, .pdf, .md, .txt) were found in the dropped item.');
+      setUploadError('No supported files (.docx, .pdf, .md, .txt) were found in the dropped item.');
     }
   };
 
@@ -155,10 +156,11 @@ export const Dropzone: React.FC<DropzoneProps> = ({
     if (e.target.files && e.target.files.length > 0) {
       const validFiles = Array.from(e.target.files).filter(isSupportedDocument);
       if (validFiles.length > 0) {
+        setUploadError(null);
         setLastUploadedCount(validFiles.length);
         onFilesAdded(validFiles);
       } else {
-        alert('No valid Word (.docx), PDF (.pdf), or Markdown (.md) files were selected.');
+        setUploadError('No valid Word (.docx), PDF (.pdf), or Markdown (.md) files were selected.');
       }
       e.target.value = '';
     }
@@ -169,10 +171,11 @@ export const Dropzone: React.FC<DropzoneProps> = ({
       const rawFiles = Array.from(e.target.files);
       const validFiles = rawFiles.filter(isSupportedDocument);
       if (validFiles.length > 0) {
+        setUploadError(null);
         setLastUploadedCount(validFiles.length);
         onFilesAdded(validFiles);
       } else {
-        alert(
+        setUploadError(
           `Scanned ${rawFiles.length} files in the folder, but found no supported (.docx, .pdf, .md) documents.`
         );
       }
@@ -261,7 +264,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({
               className="inline-flex items-center space-x-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 active:bg-slate-100 rounded-xl shadow-2xs transition-colors cursor-pointer"
             >
               <FolderPlus className="w-4 h-4 text-blue-600" />
-              <span>Upload Local Folder</span>
+              <span>Upload Folder</span>
             </button>
 
             <button
@@ -290,7 +293,14 @@ export const Dropzone: React.FC<DropzoneProps> = ({
             </span>
           </div>
 
-          {lastUploadedCount !== null && (
+          {uploadError && (
+            <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium">
+              <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+              <span>{uploadError}</span>
+            </div>
+          )}
+
+          {lastUploadedCount !== null && !uploadError && (
             <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
               <span>Successfully imported {lastUploadedCount} document(s)</span>

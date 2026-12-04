@@ -99,6 +99,7 @@ interface InlineChunk {
   isCode: boolean;
   link: string | null;
   isSpace: boolean;
+  isBreak?: boolean;
 }
 
 /**
@@ -176,6 +177,16 @@ function extractInlineChunks(tokens?: any[]): InlineChunk[] {
             ? marked.Lexer.lexInline(t.text)
             : [];
         walk(subTokens, inherited);
+      } else if (t.type === 'br') {
+        chunks.push({
+          text: '',
+          bold: inherited.bold,
+          italic: inherited.italic,
+          isCode: inherited.isCode,
+          link: inherited.link,
+          isSpace: false,
+          isBreak: true,
+        });
       } else if (t.tokens && t.tokens.length > 0) {
         // Recurse into nested token array
         walk(t.tokens, inherited);
@@ -362,6 +373,130 @@ export async function convertMarkdownToPdf(
     currentY = MARGIN_TOP;
   }
 
+  // Helper to wrap measured inline chunks strictly within maxWidth, splitting overly long words/URLs/paths so text never overflows the page
+  type MeasuredChunk = InlineChunk & {
+    width: number;
+    style: 'normal' | 'bold' | 'italic' | 'bolditalic';
+    font: 'helvetica' | 'times' | 'courier';
+    size: number;
+  };
+
+  const splitChunkToFit = (chunk: MeasuredChunk, limitWidth: number): MeasuredChunk[] => {
+    const safeLimit = Math.max(6, limitWidth);
+    if (chunk.isSpace || chunk.isBreak || chunk.width <= safeLimit || chunk.text.length <= 1) {
+      return [chunk];
+    }
+
+    setFont(chunk.style, chunk.size, chunk.font);
+    const segments: MeasuredChunk[] = [];
+    let remaining = chunk.text;
+
+    while (remaining.length > 0) {
+      const fullWidth = doc.getTextWidth(remaining);
+      if (fullWidth <= safeLimit) {
+        segments.push({ ...chunk, text: remaining, width: fullWidth });
+        break;
+      }
+
+      // Binary search for the longest prefix that fits within safeLimit
+      let low = 1;
+      let high = remaining.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (doc.getTextWidth(remaining.slice(0, mid)) <= safeLimit) {
+          low = mid;
+        } else {
+          high = mid - 1;
+        }
+      }
+
+      let cutIdx = Math.max(1, low);
+
+      // Prefer breaking after natural delimiters (/, -, _, ., ?, &, =, ,, :) in the second half of the slice
+      if (cutIdx < remaining.length && cutIdx > 4) {
+        const slice = remaining.slice(0, cutIdx);
+        const delimIdx = Math.max(
+          slice.lastIndexOf('/'),
+          slice.lastIndexOf('-'),
+          slice.lastIndexOf('_'),
+          slice.lastIndexOf('.'),
+          slice.lastIndexOf('?'),
+          slice.lastIndexOf('&'),
+          slice.lastIndexOf('='),
+          slice.lastIndexOf(','),
+          slice.lastIndexOf(':')
+        );
+        if (delimIdx >= Math.floor(cutIdx * 0.45)) {
+          cutIdx = delimIdx + 1;
+        }
+      }
+
+      const part = remaining.slice(0, cutIdx);
+      const partWidth = doc.getTextWidth(part);
+      segments.push({ ...chunk, text: part, width: partWidth });
+      remaining = remaining.slice(cutIdx);
+    }
+
+    return segments;
+  };
+
+  const wrapMeasuredChunks = (measuredChunks: MeasuredChunk[], maxWidth: number): MeasuredChunk[][] => {
+    // Keep a small right safety buffer (0.8mm) to account for inline code pills and kerning
+    const safeMaxWidth = Math.max(8, maxWidth - 0.8);
+    const lines: MeasuredChunk[][] = [];
+    let curLine: MeasuredChunk[] = [];
+    let curLineWidth = 0;
+
+    for (const rawChunk of measuredChunks) {
+      if (rawChunk.isBreak) {
+        lines.push(curLine);
+        curLine = [];
+        curLineWidth = 0;
+        continue;
+      }
+
+      // Skip leading whitespace at the beginning of a line
+      if (rawChunk.isSpace && curLine.length === 0) {
+        continue;
+      }
+
+      // Account for inline code background padding (+0.8mm) when checking fit
+      const effectiveWidth = rawChunk.isCode && !rawChunk.isSpace ? rawChunk.width + 0.8 : rawChunk.width;
+
+      // If this single token alone is wider than the entire available line width, break it into fitting pieces
+      if (!rawChunk.isSpace && effectiveWidth > safeMaxWidth) {
+        const pieces = splitChunkToFit(rawChunk, rawChunk.isCode ? safeMaxWidth - 0.8 : safeMaxWidth);
+        for (const piece of pieces) {
+          const pieceEffectiveW = piece.isCode ? piece.width + 0.8 : piece.width;
+          if (curLineWidth + pieceEffectiveW > safeMaxWidth && curLine.length > 0) {
+            lines.push(curLine);
+            curLine = [piece];
+            curLineWidth = pieceEffectiveW;
+          } else {
+            curLine.push(piece);
+            curLineWidth += pieceEffectiveW;
+          }
+        }
+        continue;
+      }
+
+      if (curLineWidth + effectiveWidth > safeMaxWidth && curLine.length > 0) {
+        lines.push(curLine);
+        curLine = rawChunk.isSpace ? [] : [rawChunk];
+        curLineWidth = rawChunk.isSpace ? 0 : effectiveWidth;
+      } else {
+        curLine.push(rawChunk);
+        curLineWidth += effectiveWidth;
+      }
+    }
+
+    if (curLine.length > 0) {
+      lines.push(curLine);
+    }
+
+    return lines;
+  };
+
   // 3. Render Inline Text Paragraph / List Item with Mixed Styles (Vector Selectable)
   const renderInlineParagraph = (
     tokens: any[],
@@ -379,34 +514,18 @@ export async function convertMarkdownToPdf(
     const lineHeightMm = fontSizePt * 0.3528 * lineSpacingMultiplier;
 
     // Measure each chunk
-    const measuredChunks = chunks.map((c) => {
+    const measuredChunks: MeasuredChunk[] = chunks.map((c) => {
       const style: 'normal' | 'bold' | 'italic' | 'bolditalic' =
         forcedStyle || (c.bold && c.italic ? 'bolditalic' : c.bold ? 'bold' : c.italic ? 'italic' : 'normal');
       const font = c.isCode ? 'courier' : baseFont;
       const size = c.isCode ? fontSizePt * 0.92 : fontSizePt;
       setFont(style, size, font);
-      const width = doc.getTextWidth(c.text);
+      const width = c.isBreak ? 0 : doc.getTextWidth(c.text);
       return { ...c, width, style, font, size };
     });
 
-    // Word wrap into lines
-    const lines: (typeof measuredChunks)[] = [];
-    let curLine: typeof measuredChunks = [];
-    let curLineWidth = 0;
-
-    for (const chunk of measuredChunks) {
-      if (curLineWidth + chunk.width > maxWidth && curLine.length > 0) {
-        lines.push(curLine);
-        curLine = chunk.isSpace ? [] : [chunk];
-        curLineWidth = chunk.isSpace ? 0 : chunk.width;
-      } else {
-        curLine.push(chunk);
-        curLineWidth += chunk.width;
-      }
-    }
-    if (curLine.length > 0) {
-      lines.push(curLine);
-    }
+    // Strict word + long-token wrapping within page bounds
+    const lines = wrapMeasuredChunks(measuredChunks, maxWidth);
 
     // Render lines into PDF stream
     for (const line of lines) {
@@ -665,7 +784,7 @@ export async function convertMarkdownToPdf(
     const chunks = extractInlineChunks(tokenList);
     if (chunks.length === 0) return [];
 
-    const measuredChunks = chunks.map((c) => {
+    const measuredChunks: MeasuredChunk[] = chunks.map((c) => {
       const style: 'normal' | 'bold' | 'italic' | 'bolditalic' =
         c.bold && (c.italic || forceItalic)
           ? 'bolditalic'
@@ -677,28 +796,11 @@ export async function convertMarkdownToPdf(
       const font = c.isCode ? 'courier' : baseFont;
       const size = c.isCode ? fontSizePt * 0.92 : fontSizePt;
       setFont(style, size, font);
-      const width = doc.getTextWidth(c.text);
+      const width = c.isBreak ? 0 : doc.getTextWidth(c.text);
       return { ...c, width, style, font, size };
     });
 
-    const lines: (typeof measuredChunks)[] = [];
-    let curLine: typeof measuredChunks = [];
-    let curLineWidth = 0;
-
-    for (const chunk of measuredChunks) {
-      if (curLineWidth + chunk.width > maxWidth && curLine.length > 0) {
-        lines.push(curLine);
-        curLine = chunk.isSpace ? [] : [chunk];
-        curLineWidth = chunk.isSpace ? 0 : chunk.width;
-      } else {
-        curLine.push(chunk);
-        curLineWidth += chunk.width;
-      }
-    }
-    if (curLine.length > 0) {
-      lines.push(curLine);
-    }
-    return lines;
+    return wrapMeasuredChunks(measuredChunks, maxWidth);
   };
 
   // 6. Main Sequential Vector Layout Engine
@@ -765,7 +867,7 @@ export async function convertMarkdownToPdf(
       const renderList = async (listToken: Tokens.List, nestLevel = 0) => {
         const isOrdered = listToken.ordered;
         const startNum = listToken.start || 1;
-        const baseIndent = MARGIN_LEFT + 2 + nestLevel * 6;
+        const baseIndent = MARGIN_LEFT + 2 + Math.min(nestLevel * 6, 48);
 
         for (let itemIdx = 0; itemIdx < listToken.items.length; itemIdx++) {
           const item = listToken.items[itemIdx];
@@ -1214,33 +1316,17 @@ export async function convertMarkdownToPdf(
         const chunks = extractInlineChunks(effectiveTokens);
         const fontSizePt = isHeader ? 8.5 : 8.0;
 
-        const measuredChunks = chunks.map((c) => {
+        const measuredChunks: MeasuredChunk[] = chunks.map((c) => {
           const style: 'normal' | 'bold' | 'italic' | 'bolditalic' =
             isHeader ? 'bold' : (c.bold && c.italic ? 'bolditalic' : c.bold ? 'bold' : c.italic ? 'italic' : 'normal');
           const font = c.isCode ? 'courier' : baseFont;
           const size = c.isCode ? fontSizePt * 0.92 : fontSizePt;
           setFont(style, size, font);
-          const width = doc.getTextWidth(c.text);
+          const width = c.isBreak ? 0 : doc.getTextWidth(c.text);
           return { ...c, width, style, font, size };
         });
 
-        const lines: (typeof measuredChunks)[] = [];
-        let curLine: typeof measuredChunks = [];
-        let curLineWidth = 0;
-
-        for (const chunk of measuredChunks) {
-          if (curLineWidth + chunk.width > maxWidth && curLine.length > 0) {
-            lines.push(curLine);
-            curLine = chunk.isSpace ? [] : [chunk];
-            curLineWidth = chunk.isSpace ? 0 : chunk.width;
-          } else {
-            curLine.push(chunk);
-            curLineWidth += chunk.width;
-          }
-        }
-        if (curLine.length > 0) {
-          lines.push(curLine);
-        }
+        const lines = wrapMeasuredChunks(measuredChunks, maxWidth);
         if (lines.length === 0) {
           lines.push([
             {

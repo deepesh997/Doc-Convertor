@@ -1,15 +1,10 @@
 import React, { useState, useMemo } from 'react';
 import {
   FileText,
-  Download,
   Trash2,
   Eye,
-  FileCheck,
-  RefreshCw,
-  Archive,
   Folder,
   FileType,
-  Loader2,
   FileCode,
   Search,
   CheckCircle2,
@@ -21,12 +16,7 @@ interface FileListProps {
   files: MarkdownFileItem[];
   activeFileId: string | null;
   onSelectFile: (id: string) => void;
-  onDownloadMarkdown: (file: MarkdownFileItem) => void;
-  onDownloadDocx: (file: MarkdownFileItem) => Promise<void> | void;
-  onDownloadPdf: (file: MarkdownFileItem) => Promise<void> | void;
   onRemoveFile: (id: string) => void;
-  onReconvertFile: (id: string) => void;
-  onDownloadAll?: () => void;
   onClearAll?: () => void;
 }
 
@@ -34,41 +24,13 @@ export const FileList: React.FC<FileListProps> = ({
   files,
   activeFileId,
   onSelectFile,
-  onDownloadMarkdown,
-  onDownloadDocx,
-  onDownloadPdf,
   onRemoveFile,
-  onReconvertFile,
-  onDownloadAll,
   onClearAll,
 }) => {
-  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
-  const [downloadingDocxId, setDownloadingDocxId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [formatFilter, setFormatFilter] = useState<'all' | 'markdown' | 'docx' | 'pdf'>('all');
   const [visibleLimit, setVisibleLimit] = useState(25);
-
-  const handlePdfDownload = async (file: MarkdownFileItem) => {
-    setDownloadingPdfId(file.id);
-    try {
-      await onDownloadPdf(file);
-    } catch (err) {
-      console.error('PDF Download failed:', err);
-    } finally {
-      setDownloadingPdfId(null);
-    }
-  };
-
-  const handleDocxDownload = async (file: MarkdownFileItem) => {
-    setDownloadingDocxId(file.id);
-    try {
-      await onDownloadDocx(file);
-    } catch (err) {
-      console.error('DOCX Download failed:', err);
-    } finally {
-      setDownloadingDocxId(null);
-    }
-  };
+  const [confirmClear, setConfirmClear] = useState(false);
 
   // Compute counts
   const mdCount = files.filter((f) => f.sourceType === 'markdown').length;
@@ -116,33 +78,39 @@ export const FileList: React.FC<FileListProps> = ({
 
         <div className="flex items-center space-x-2 flex-wrap gap-y-1">
           {onClearAll && files.length > 1 && (
-            <button
-              onClick={() => {
-                if (window.confirm(`Are you sure you want to remove all ${files.length} documents?`)) {
-                  onClearAll();
-                }
-              }}
-              className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 border border-red-200/80 rounded-lg transition-colors cursor-pointer"
-              title="Clear all loaded documents"
-            >
-              <Trash2 className="w-3.5 h-3.5 text-red-500" />
-              <span>Clear All</span>
-            </button>
-          )}
-
-          {onDownloadAll && files.length > 0 && (
-            <button
-              onClick={onDownloadAll}
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 rounded-lg transition-colors cursor-pointer"
-            >
-              <Archive className="w-3.5 h-3.5 text-blue-600" />
-              <span>Batch Download ({files.length})</span>
-            </button>
+            confirmClear ? (
+              <div className="inline-flex items-center space-x-1.5">
+                <button
+                  onClick={() => {
+                    onClearAll();
+                    setConfirmClear(false);
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors cursor-pointer"
+                >
+                  Confirm Clear ({files.length})
+                </button>
+                <button
+                  onClick={() => setConfirmClear(false)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfirmClear(true)}
+                className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 border border-red-200/80 rounded-lg transition-colors cursor-pointer"
+                title="Clear all loaded documents"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                <span>Clear All</span>
+              </button>
+            )
           )}
         </div>
       </div>
 
-      {/* Search & Filter Toolbar for 100+ documents */}
+      {/* Search & Filter Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
         {/* Format Filter Chips */}
         <div className="flex items-center space-x-1 bg-slate-100/80 p-1 rounded-xl shrink-0 overflow-x-auto">
@@ -207,7 +175,7 @@ export const FileList: React.FC<FileListProps> = ({
           {searchQuery && (
             <button
               onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
             >
               <XCircle className="w-3.5 h-3.5" />
             </button>
@@ -223,7 +191,7 @@ export const FileList: React.FC<FileListProps> = ({
           return (
             <div
               key={file.id}
-              className={`py-3 px-3 rounded-xl transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+              className={`py-3 px-3 rounded-xl transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                 isActive
                   ? 'bg-blue-50/70 border border-blue-200 shadow-2xs'
                   : 'hover:bg-slate-50/80 border border-transparent'
@@ -302,18 +270,12 @@ export const FileList: React.FC<FileListProps> = ({
                     <span>{file.wordCount} words</span>
                     <span>•</span>
                     <span>{(file.size / 1024).toFixed(1)} KB</span>
-                    <span>•</span>
-                    <span className="text-slate-400">
-                      Export available: <strong className="text-slate-600">.md</strong>,{' '}
-                      <strong className="text-slate-600">.docx</strong>,{' '}
-                      <strong className="text-slate-600">.pdf</strong>
-                    </span>
                   </div>
                 </div>
               </div>
 
-              {/* Action Buttons: Download MD, DOCX, PDF */}
-              <div className="flex items-center space-x-1.5 flex-wrap gap-y-1 self-end lg:self-center shrink-0">
+              {/* Row Actions: Select & Remove (Exports live in the Workspace toolbar below) */}
+              <div className="flex items-center space-x-1.5 self-end sm:self-center shrink-0">
                 <button
                   onClick={() => onSelectFile(file.id)}
                   className={`inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
@@ -327,56 +289,6 @@ export const FileList: React.FC<FileListProps> = ({
                   <span>{isActive ? 'Editing' : 'Open'}</span>
                 </button>
 
-                {/* Download .md */}
-                <button
-                  onClick={() => onDownloadMarkdown(file)}
-                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg shadow-2xs transition-colors cursor-pointer"
-                  title="Download as Markdown (.md)"
-                >
-                  <FileCode className="w-3.5 h-3.5 text-slate-600" />
-                  <span>.md</span>
-                </button>
-
-                {/* Download .docx */}
-                <button
-                  onClick={() => handleDocxDownload(file)}
-                  disabled={downloadingDocxId === file.id}
-                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors cursor-pointer"
-                  title="Download formatted Word document (.docx)"
-                >
-                  {downloadingDocxId === file.id ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  <span>.docx</span>
-                </button>
-
-                {/* Download .pdf */}
-                <button
-                  onClick={() => handlePdfDownload(file)}
-                  disabled={downloadingPdfId === file.id}
-                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-lg shadow-2xs transition-colors cursor-pointer"
-                  title="Download formatted PDF document (.pdf)"
-                >
-                  {downloadingPdfId === file.id ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <FileType className="w-3.5 h-3.5" />
-                  )}
-                  <span>.pdf</span>
-                </button>
-
-                {/* Reconvert */}
-                <button
-                  onClick={() => onReconvertFile(file.id)}
-                  className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                  title="Re-render document"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
-
-                {/* Remove */}
                 <button
                   onClick={() => onRemoveFile(file.id)}
                   className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
