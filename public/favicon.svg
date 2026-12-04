@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="55%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#4338CA" />
+    </linearGradient>
+    <linearGradient id="page-grad" x1="16" y1="10" x2="48" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#EFF6FF" />
+    </linearGradient>
+  </defs>
+  <!-- Rounded App Icon Container -->
+  <rect width="64" height="64" rx="15" fill="url(#bg-grad)" />
+  <!-- Document Silhouette with Folded Corner -->
+  <path
+    d="M19 13C17.3431 13 16 14.3431 16 16V48C16 49.6569 17.3431 51 19 51H45C46.6569 51 48 49.6569 48 48V24L37 13H19Z"
+    fill="url(#page-grad)"
+  />
+  <!-- Folded Dog-Ear Corner -->
+  <path
+    d="M37 13V21C37 22.6569 38.3431 24 40 24H48L37 13Z"
+    fill="#BFDBFE"
+  />
+  <!-- Text Lines -->
+  <rect x="22" y="21" width="10" height="2.6" rx="1.3" fill="#93C5FD" />
+  <!-- Bidirectional Conversion Arrows -->
+  <path
+    d="M23 32H40M40 32L35.5 27.8M40 32L35.5 36.2"
+    stroke="#1D4ED8"
+    stroke-width="3"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M41 42H24M24 42L28.5 37.8M24 42L28.5 46.2"
+    stroke="#4338CA"
+    stroke-width="3"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

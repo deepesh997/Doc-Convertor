@@ -1,6 +1,5 @@
 import React, { useRef } from 'react';
 import {
-  FileCode,
   Settings,
   Plus,
   Sparkles,
@@ -9,7 +8,6 @@ import {
   FolderPlus,
   GraduationCap,
   ExternalLink,
-  ArrowLeftRight,
 } from 'lucide-react';
 import { isSupportedDocument } from './Dropzone';
 
@@ -63,10 +61,12 @@ export const Header: React.FC<HeaderProps> = ({
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16 gap-4">
           {/* Logo & Branding */}
-          <div className="flex items-center space-x-3.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-linear-to-br from-blue-600 via-blue-700 to-indigo-700 flex items-center justify-center text-white shadow-sm shadow-blue-500/20 shrink-0">
-              <ArrowLeftRight className="w-5 h-5" />
-            </div>
+          <div className="flex items-center space-x-3 min-w-0">
+            <img
+              src="/favicon.svg"
+              alt="Universal Document Converter"
+              className="w-10 h-10 rounded-xl shadow-sm shadow-blue-500/20 shrink-0"
+            />
             <div className="min-w-0">
               <div className="flex items-center space-x-2.5 flex-nowrap">
                 <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight whitespace-nowrap">
